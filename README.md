@@ -59,19 +59,19 @@ ADLiveLink/
 ### 1. 安装插件
 
 1. 打开 Blender，进入 `编辑 -> 偏好设置 -> 插件 -> 从磁盘安装...`。
-2. 选择仓库中的 [addon/ad\_live\_link.zip](https://www.google.com/search?q=addon%2Fad_live_link.zip)。
+2. 选择仓库中的 [addon/ad_live_link.zip](addon/ad_live_link.zip)。
 3. 勾选启用 `System: ADLiveLink`。
 4. 启用后可在 3D 视口右侧边栏（按 `N` 键）找到 **`ADLiveLink`** 标签页，查看当前监听端口，并按需勾选编辑 / 雕刻 / 姿态 / 其他模式同步。
 
 ### 2. 修改源码后重新打包
 
-插件源码位于 [addon/ad\_live\_link/](https://www.google.com/search?q=addon%2Fad_live_link%2F)，不依赖任何外部构建框架。修改后在仓库根目录运行：
+插件源码位于 [addon/ad_live_link/](addon/ad_live_link/)，不依赖任何外部构建框架。修改后在仓库根目录运行：
 
 ```bash
 python addon/package.py
 ```
 
-即可重新生成 [addon/ad\_live\_link.zip](https://www.google.com/search?q=addon%2Fad_live_link.zip)。
+即可重新生成 [addon/ad_live_link.zip](addon/ad_live_link.zip)。
 
 ## 快速上手（C++20）
 
@@ -249,8 +249,8 @@ for inst in snap.instances.values():
 
 ## 协议与二进制布局
 
-完整的控制事件字段、客户端回写指令（`WRITE_MATERIAL_DATA` / `WRITE_MESH_VERTICES` / `WRITE_ACK`）、会话文件格式与共享内存 6 段二进制偏移规范，请参阅 [protocol/PROTOCOL.md](https://www.google.com/search?q=protocol%2FPROTOCOL.md)。
+完整的控制事件字段、客户端回写指令（`WRITE_MATERIAL_DATA` / `WRITE_MESH_VERTICES` / `WRITE_ACK`）、会话文件格式与共享内存 6 段二进制偏移规范，请参阅 [protocol/PROTOCOL.md](protocol/PROTOCOL.md)。
 
 ## 许可证
 
-本项目基于 [MIT License](https://www.google.com/search?q=LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源。
