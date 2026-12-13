@@ -65,6 +65,24 @@ manifest = {
     "view": None,
 }
 
+def _json_prop(v):
+    if v is None or isinstance(v, (bool, int, float, str)): return v
+    if hasattr(v, "to_dict"): return _json_prop(v.to_dict())
+    if hasattr(v, "to_list"): return [_json_prop(x) for x in v.to_list()]
+    if isinstance(v, dict): return {str(k): _json_prop(val) for k, val in v.items()}
+    if isinstance(v, (list, tuple)): return [_json_prop(x) for x in v]
+    return None
+
+def _custom_props(block):
+    out = {}
+    for k in block.keys():
+        if not isinstance(k, str) or k in {UUID_PROP, "_RNA_UI"} or k.startswith("_"):
+            continue
+        val = _json_prop(block[k])
+        if val is not None or block[k] is None:
+            out[k] = val
+    return out
+
 # Materials
 for mat in bpy.data.materials:
     mu = uid(mat)
@@ -82,6 +100,7 @@ for mat in bpy.data.materials:
     manifest["materials"][mu] = {
         "material_uuid": mu, "name": mat.name, "base_color": bc,
         "metallic": met, "roughness": rgh, "use_nodes": nt is not None,
+        "custom_properties": _custom_props(mat),
     }
 
 # World
@@ -333,6 +352,7 @@ def load_blend(
             metallic=float(mat["metallic"]),
             roughness=float(mat["roughness"]),
             use_nodes=bool(mat["use_nodes"]),
+            custom_properties=dict(mat.get("custom_properties") or {}),
         )
 
     for oid, l in manifest["lights"].items():

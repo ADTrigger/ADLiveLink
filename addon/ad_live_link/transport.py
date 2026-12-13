@@ -3,10 +3,68 @@
 from __future__ import annotations
 
 import json
+import mmap
 import queue
 import socket
 import threading
 from multiprocessing import shared_memory
+
+
+class IncomingSharedMemoryCache:
+    """Caches read-only views of client-owned Windows named shared memory."""
+
+    def __init__(self):
+        self._mappings: dict[str, tuple[mmap.mmap, int]] = {}
+        self._owners: dict[object, set[str]] = {}
+        self._lock = threading.Lock()
+
+    def get_mapping(self, name: str, required_size: int, *, total_size: int = 0, owner=None) -> mmap.mmap:
+        target_size = max(int(total_size), int(required_size))
+        with self._lock:
+            existing = self._mappings.get(name)
+            if existing is not None:
+                mapping, mapped_size = existing
+                if mapped_size >= required_size:
+                    if owner is not None:
+                        self._owners.setdefault(owner, set()).add(name)
+                    return mapping
+                try:
+                    mapping.close()
+                except OSError:
+                    pass
+                self._mappings.pop(name, None)
+
+            mapping = mmap.mmap(-1, target_size, tagname=name, access=mmap.ACCESS_READ)
+            self._mappings[name] = (mapping, target_size)
+            if owner is not None:
+                self._owners.setdefault(owner, set()).add(name)
+            return mapping
+
+    def release_owner(self, owner) -> None:
+        with self._lock:
+            names = self._owners.pop(owner, None)
+            if not names:
+                return
+            still_referenced = set()
+            for other_names in self._owners.values():
+                still_referenced.update(other_names)
+            for name in names - still_referenced:
+                entry = self._mappings.pop(name, None)
+                if entry is not None:
+                    try:
+                        entry[0].close()
+                    except OSError:
+                        pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            for mapping, _size in self._mappings.values():
+                try:
+                    mapping.close()
+                except OSError:
+                    pass
+            self._mappings.clear()
+            self._owners.clear()
 
 
 class SharedMemoryRingBuffer:
@@ -60,7 +118,8 @@ class ControlChannel:
         self._messages = queue.Queue()
         self._coalesced_messages = {}
         self._coalesced_pending = set()
-        self._commands = queue.Queue(maxsize=128)
+        self._commands = queue.Queue(maxsize=512)
+        self._disconnected_clients = queue.Queue()
         self._latest_ready = None
         self._stop = threading.Event()
         self._thread = None
@@ -186,14 +245,32 @@ class ControlChannel:
         with self._lock:
             self._clients.discard(client)
             self._client_buffers.pop(client, None)
+        self._disconnected_clients.put_nowait(client)
         client.close()
+
+    def send_to_client(self, client, message: dict) -> bool:
+        if client is None:
+            return False
+        with self._lock:
+            if client not in self._clients:
+                return False
+        return self._send_raw_to_client(client, self._encode_message(message))
+
+    def pop_disconnected_clients(self) -> list:
+        disconnected = []
+        while True:
+            try:
+                disconnected.append(self._disconnected_clients.get_nowait())
+            except queue.Empty:
+                break
+        return disconnected
 
     def _read_commands(self):
         with self._lock:
             clients = tuple(self._clients)
         for client in clients:
             try:
-                chunk = client.recv(4096)
+                chunk = client.recv(65536)
             except BlockingIOError:
                 continue
             except OSError:
@@ -207,17 +284,23 @@ class ControlChannel:
                 lines = buffer.split("\n")
                 self._client_buffers[client] = lines.pop()
             for line in lines:
+                if not line.strip():
+                    continue
                 try:
                     command = json.loads(line)
-                    self._commands.put_nowait(command)
+                    self._commands.put_nowait((client, command))
                 except (json.JSONDecodeError, queue.Full):
                     continue
 
     def next_command(self):
+        _client, command = self.next_command_with_client()
+        return command
+
+    def next_command_with_client(self):
         try:
             return self._commands.get_nowait()
         except queue.Empty:
-            return None
+            return None, None
 
     def _send_pending(self) -> None:
         try:

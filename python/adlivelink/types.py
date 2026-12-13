@@ -55,6 +55,16 @@ class MaterialData:
     metallic: float = 0.0
     roughness: float = 0.5
     use_nodes: bool = False
+    custom_properties: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class WriteAck:
+    command: str
+    ok: bool
+    uuid: str = ""
+    request_id: str = ""
+    error: str = ""
 
 
 @dataclass(slots=True)

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import mmap
+from multiprocessing import shared_memory
+import os
 import socket
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
+from uuid import uuid4
 
 import numpy as np
 
@@ -22,9 +25,11 @@ from .types import (
     SessionInfo,
     ViewState,
     WorldData,
+    WriteAck,
 )
 
 SHARED_MEMORY_SIZE = 64 * 1024 * 1024
+WRITE_SHARED_MEMORY_SIZE = 32 * 1024 * 1024
 
 
 def _to_mat4(values) -> np.ndarray:
@@ -40,11 +45,18 @@ class LiveLinkClient:
         host: str | None = None,
         port: int | None = None,
         on_update: Callable[[int], None] | None = None,
+        on_write_ack: Callable[[WriteAck], None] | None = None,
     ) -> None:
         self._pinned_host = host
         self._pinned_port = port
         self._on_update = on_update
+        self._on_write_ack = on_write_ack
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._active_sock: socket.socket | None = None
+        self._write_shm: shared_memory.SharedMemory | None = None
+        self._write_shm_size = 0
+        self._write_shm_offset = 0
         self._update_event = threading.Event()
         self._running = False
         self._connected = False
@@ -93,6 +105,7 @@ class LiveLinkClient:
             self._thread.join(timeout=2.0)
             self._thread = None
         self._close_shm()
+        self._close_write_shm()
         self._connected = False
 
     def switch_next(self) -> None:
@@ -109,6 +122,126 @@ class LiveLinkClient:
 
     def request_snapshot(self) -> None:
         self._snapshot_requested = True
+
+    def _send_command(self, payload: dict[str, Any]) -> bool:
+        data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._send_lock:
+            sock = self._active_sock
+            if sock is None:
+                return False
+            try:
+                sock.sendall(data)
+                return True
+            except OSError:
+                return False
+
+    def _ensure_write_shm(self, min_size: int) -> shared_memory.SharedMemory:
+        target_size = max(WRITE_SHARED_MEMORY_SIZE, int(min_size))
+        if self._write_shm is not None and self._write_shm_size >= target_size:
+            return self._write_shm
+        self._close_write_shm()
+        name = f"ad-live-link-in-{os.getpid()}-{uuid4().hex[:12]}"
+        self._write_shm = shared_memory.SharedMemory(name=name, create=True, size=target_size)
+        self._write_shm_size = target_size
+        self._write_shm_offset = 0
+        return self._write_shm
+
+    def _close_write_shm(self) -> None:
+        if self._write_shm is not None:
+            try:
+                self._write_shm.close()
+            except OSError:
+                pass
+            try:
+                self._write_shm.unlink()
+            except OSError:
+                pass
+            self._write_shm = None
+            self._write_shm_size = 0
+            self._write_shm_offset = 0
+
+    def write_material(
+        self,
+        material_uuid: str,
+        *,
+        name: str | None = None,
+        base_color: tuple[float, float, float, float] | list[float] | None = None,
+        metallic: float | None = None,
+        roughness: float | None = None,
+        use_nodes: bool | None = None,
+        custom_properties: dict[str, Any] | None = None,
+        create_if_missing: bool = False,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        cmd: dict[str, Any] = {
+            "event": "WRITE_MATERIAL_DATA",
+            "material_uuid": material_uuid,
+        }
+        if name is not None:
+            cmd["name"] = name
+        if base_color is not None:
+            cmd["base_color"] = [float(c) for c in base_color]
+        if metallic is not None:
+            cmd["metallic"] = float(metallic)
+        if roughness is not None:
+            cmd["roughness"] = float(roughness)
+        if use_nodes is not None:
+            cmd["use_nodes"] = bool(use_nodes)
+        if custom_properties is not None:
+            cmd["custom_properties"] = custom_properties
+        if create_if_missing:
+            cmd["create_if_missing"] = True
+        if echo:
+            cmd["echo"] = True
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_mesh_vertices(
+        self,
+        mesh_uuid: str,
+        positions: np.ndarray,
+        *,
+        update_normals: bool = True,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        arr = np.ascontiguousarray(positions, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[1] == 3:
+            vertex_count = int(arr.shape[0])
+        elif arr.ndim == 1 and arr.size % 3 == 0:
+            vertex_count = int(arr.size // 3)
+        else:
+            raise ValueError("positions must have shape (V, 3) or flat length V*3")
+        raw = arr.tobytes()
+        size = len(raw)
+        cmd: dict[str, Any] = {
+            "event": "WRITE_MESH_VERTICES",
+            "mesh_uuid": mesh_uuid,
+            "vertex_count": vertex_count,
+            "coordinates_bytes": size,
+            "update_normals": bool(update_normals),
+            "echo": bool(echo),
+        }
+        if size > 0:
+            with self._send_lock:
+                shm = self._ensure_write_shm(size)
+                aligned = (size + 15) & ~15
+                if self._write_shm_offset + aligned > self._write_shm_size:
+                    self._write_shm_offset = 0
+                offset = self._write_shm_offset
+                self._write_shm_offset = offset + aligned
+                shm.buf[offset:offset + size] = raw
+                cmd["shared_memory"] = {
+                    "name": shm.name,
+                    "offset": offset,
+                    "size": size,
+                    "total_size": self._write_shm_size,
+                }
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
 
     def wait_for_snapshot(self, timeout: float = 5.0) -> bool:
         """Block until at least one scene update arrives after connection."""
@@ -258,6 +391,18 @@ class LiveLinkClient:
                 rev = self._scene.revision
             self._notify(rev)
             return
+        if event == "WRITE_ACK":
+            if self._on_write_ack is not None:
+                self._on_write_ack(
+                    WriteAck(
+                        command=str(msg.get("command", "")),
+                        ok=bool(msg.get("ok", False)),
+                        uuid=str(msg.get("uuid", "")),
+                        request_id=str(msg.get("request_id", "")),
+                        error=str(msg.get("error", "")),
+                    )
+                )
+            return
         if event == "MESH_UPDATE":
             self._apply_mesh_update(msg)
             return
@@ -326,6 +471,7 @@ class LiveLinkClient:
                     metallic=float(msg.get("metallic", 0.0)),
                     roughness=float(msg.get("roughness", 0.5)),
                     use_nodes=bool(msg.get("use_nodes", False)),
+                    custom_properties=dict(msg.get("custom_properties") or {}),
                 )
                 self._scene.revision += 1
                 rev = self._scene.revision
@@ -436,6 +582,8 @@ class LiveLinkClient:
 
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(0.2)
+            with self._send_lock:
+                self._active_sock = sock
             self._connected = True
             buf = b""
             switching = False
@@ -448,7 +596,7 @@ class LiveLinkClient:
                                 break
                     if self._snapshot_requested:
                         self._snapshot_requested = False
-                        sock.sendall(b'{"event":"REQUEST_SNAPSHOT"}\n')
+                        self._send_command({"event": "REQUEST_SNAPSHOT"})
                     try:
                         chunk = sock.recv(65536)
                     except socket.timeout:
@@ -464,6 +612,8 @@ class LiveLinkClient:
                 pass
             finally:
                 self._connected = False
+                with self._send_lock:
+                    self._active_sock = None
                 self._close_shm()
                 sock.close()
                 with self._lock:

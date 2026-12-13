@@ -13,6 +13,7 @@ from .types import (
     SessionInfo,
     ViewState,
     WorldData,
+    WriteAck,
 )
 
 __all__ = [
@@ -26,6 +27,7 @@ __all__ = [
     "SessionInfo",
     "ViewState",
     "WorldData",
+    "WriteAck",
     "discover_sessions",
     "load_blend",
 ]

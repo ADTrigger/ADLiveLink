@@ -11,9 +11,53 @@ try:
 except ImportError:
     np = None
 
-from .uuid_registry import ensure_uuid
+from .uuid_registry import UUID_PROPERTY, ensure_uuid
 
 MESH_CONVERTIBLE_TYPES = frozenset({"MESH", "CURVE", "SURFACE", "FONT", "META"})
+_IGNORED_CUSTOM_PROP_KEYS = frozenset({UUID_PROPERTY, "_RNA_UI"})
+
+
+def _to_json_compatible(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if hasattr(value, "to_dict"):
+        try:
+            return _to_json_compatible(value.to_dict())
+        except Exception:
+            return None
+    if hasattr(value, "to_list"):
+        try:
+            return [_to_json_compatible(item) for item in value.to_list()]
+        except Exception:
+            return None
+    if isinstance(value, dict):
+        result = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                continue
+            converted = _to_json_compatible(v)
+            if converted is not None or v is None:
+                result[k] = converted
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_to_json_compatible(item) for item in value]
+    return None
+
+
+def collect_custom_properties(data_block) -> dict:
+    """Extract user-defined JSON-serializable IDProperties from a Blender datablock."""
+
+    result = {}
+    if not hasattr(data_block, "keys"):
+        return result
+    for key in data_block.keys():
+        if not isinstance(key, str) or key in _IGNORED_CUSTOM_PROP_KEYS or key.startswith("_"):
+            continue
+        raw = data_block[key]
+        converted = _to_json_compatible(raw)
+        if converted is not None or raw is None:
+            result[key] = converted
+    return result
 
 
 def _matrix_values(matrix) -> list[float]:
@@ -249,6 +293,7 @@ def collect_material_update(material) -> dict:
         "metallic": metallic,
         "roughness": roughness,
         "use_nodes": bool(getattr(material, "use_nodes", False)),
+        "custom_properties": collect_custom_properties(material),
     }
 
 

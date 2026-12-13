@@ -22,6 +22,8 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -84,6 +86,28 @@ struct MaterialData {
     float metallic = 0.0f;
     float roughness = 0.5f;
     bool use_nodes = false;
+    std::string custom_properties_json; // Raw JSON object string (e.g. "{}" or "{\"adev_mat\":...}")
+};
+
+struct MaterialWrite {
+    std::string material_uuid;
+    std::optional<std::string> name;
+    std::optional<Vec4> base_color;
+    std::optional<float> metallic;
+    std::optional<float> roughness;
+    std::optional<bool> use_nodes;
+    std::string custom_properties_json; // Optional raw JSON object string, e.g. "{\"key\":\"val\"}"
+    bool create_if_missing = false;
+    bool echo = false;
+    std::string request_id;
+};
+
+struct WriteAck {
+    std::string request_id;
+    std::string command;
+    std::string uuid;
+    std::string error;
+    bool ok = false;
 };
 
 struct LightData {
@@ -260,6 +284,110 @@ inline bool read_json_string_array(const char*& p, const char* end, std::vector<
     return false;
 }
 
+inline std::string json_escape(std::string_view input) {
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (char c : input) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
+                    out += buf;
+                } else {
+                    out.push_back(c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+struct SharedMemoryWriter {
+    static constexpr size_t ALIGNMENT = 16;
+    HANDLE handle = nullptr;
+    void* address = nullptr;
+    size_t total_size = 0;
+    size_t write_offset = 0;
+    uint64_t sequence = 0;
+    std::string name;
+    std::mutex mutex;
+
+    ~SharedMemoryWriter() { close(); }
+
+    void close() {
+        std::lock_guard lock(mutex);
+        if (address) {
+            UnmapViewOfFile(address);
+            address = nullptr;
+        }
+        if (handle) {
+            CloseHandle(handle);
+            handle = nullptr;
+        }
+        total_size = 0;
+        write_offset = 0;
+        name.clear();
+    }
+
+    bool ensure_open(size_t min_size = 32 * 1024 * 1024) {
+        std::lock_guard lock(mutex);
+        if (address && total_size >= min_size) return true;
+        if (address) {
+            UnmapViewOfFile(address);
+            address = nullptr;
+        }
+        if (handle) {
+            CloseHandle(handle);
+            handle = nullptr;
+        }
+        const size_t alloc_size = std::max(min_size, static_cast<size_t>(32 * 1024 * 1024));
+        const DWORD pid = GetCurrentProcessId();
+        const uint64_t tick = GetTickCount64();
+        name = "ad-live-link-in-" + std::to_string(pid) + "-" + std::to_string(tick) + "-" + std::to_string(++sequence);
+        const DWORD hi = static_cast<DWORD>((static_cast<uint64_t>(alloc_size) >> 32) & 0xFFFFFFFFULL);
+        const DWORD lo = static_cast<DWORD>(static_cast<uint64_t>(alloc_size) & 0xFFFFFFFFULL);
+        handle = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, hi, lo, name.c_str());
+        if (!handle) {
+            name.clear();
+            return false;
+        }
+        address = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, alloc_size);
+        if (!address) {
+            CloseHandle(handle);
+            handle = nullptr;
+            name.clear();
+            return false;
+        }
+        total_size = alloc_size;
+        write_offset = 0;
+        return true;
+    }
+
+    bool write(const void* data, size_t size, std::string& out_name, size_t& out_offset, size_t& out_total_size) {
+        if (!ensure_open(size)) return false;
+        std::lock_guard lock(mutex);
+        if (!address || size > total_size) return false;
+        const size_t aligned = (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
+        if (write_offset + aligned > total_size) write_offset = 0;
+        out_offset = write_offset;
+        write_offset += aligned;
+        if (size > 0) {
+            std::memcpy(static_cast<std::byte*>(address) + out_offset, data, size);
+        }
+        out_name = name;
+        out_total_size = total_size;
+        return true;
+    }
+};
+
 struct SharedMemoryView {
     HANDLE handle = nullptr;
     const void* address = nullptr;
@@ -309,6 +437,12 @@ struct ParsedMessage {
     std::string_view shared_memory;
     std::string_view projection;
     std::string_view source;
+    std::string_view custom_properties_json;
+    std::string_view request_id;
+    std::string_view command;
+    std::string_view uuid;
+    std::string_view error;
+    bool ok = false;
     Mat4 matrix_world = identity_mat4();
     bool has_matrix = false;
     Vec4 color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -364,7 +498,13 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
         if (p >= end) return;
 
         if (*p == '{') {
-            parse_json_object(p, end, msg);
+            if (key == "custom_properties") {
+                const char* obj_start = p;
+                skip_json_value(p, end);
+                msg.custom_properties_json = std::string_view(obj_start, static_cast<size_t>(p - obj_start));
+            } else {
+                parse_json_object(p, end, msg);
+            }
         } else if (*p == '[') {
             if (key == "matrix_world") {
                 msg.has_matrix = read_json_mat4(p, end, msg.matrix_world);
@@ -392,12 +532,17 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
             else if (key == "shared_memory") msg.shared_memory = val;
             else if (key == "projection") msg.projection = val;
             else if (key == "source") msg.source = val;
+            else if (key == "request_id") msg.request_id = val;
+            else if (key == "command") msg.command = val;
+            else if (key == "uuid") msg.uuid = val;
+            else if (key == "error") msg.error = val;
         } else if (*p == 't' || *p == 'f') {
             const bool val = (*p == 't');
             skip_json_value(p, end);
             if (key == "is_instance") msg.is_instance = val;
             else if (key == "use_nodes") msg.use_nodes = val;
             else if (key == "has_uv") msg.has_uv = val;
+            else if (key == "ok") msg.ok = val;
         } else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) {
             char* next = nullptr;
             const double num = std::strtod(p, &next);
@@ -525,6 +670,7 @@ inline std::vector<SessionInfo> discover_sessions() {
 class Client {
 public:
     using UpdateCallback = std::function<void(uint64_t)>;
+    using WriteAckCallback = std::function<void(const WriteAck&)>;
 
     Client() {
         WSADATA wsa{};
@@ -533,6 +679,7 @@ public:
 
     ~Client() {
         stop();
+        write_shm_.close();
         if (wsa_ok_) WSACleanup();
     }
 
@@ -542,6 +689,81 @@ public:
     void set_on_update(UpdateCallback cb) {
         std::lock_guard lock(callback_mutex_);
         on_update_ = std::move(cb);
+    }
+
+    void set_on_write_ack(WriteAckCallback cb) {
+        std::lock_guard lock(callback_mutex_);
+        on_write_ack_ = std::move(cb);
+    }
+
+    bool write_material(const MaterialWrite& req) {
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_MATERIAL_DATA\",\"material_uuid\":\""
+            << detail::json_escape(req.material_uuid) << "\"";
+        if (req.name.has_value()) {
+            oss << ",\"name\":\"" << detail::json_escape(*req.name) << "\"";
+        }
+        if (req.base_color.has_value()) {
+            const auto& c = *req.base_color;
+            oss << ",\"base_color\":[" << c[0] << "," << c[1] << "," << c[2] << "," << c[3] << "]";
+        }
+        if (req.metallic.has_value()) {
+            oss << ",\"metallic\":" << *req.metallic;
+        }
+        if (req.roughness.has_value()) {
+            oss << ",\"roughness\":" << *req.roughness;
+        }
+        if (req.use_nodes.has_value()) {
+            oss << ",\"use_nodes\":" << (*req.use_nodes ? "true" : "false");
+        }
+        if (!req.custom_properties_json.empty()) {
+            oss << ",\"custom_properties\":" << req.custom_properties_json;
+        }
+        if (req.create_if_missing) {
+            oss << ",\"create_if_missing\":true";
+        }
+        if (req.echo) {
+            oss << ",\"echo\":true";
+        }
+        if (!req.request_id.empty()) {
+            oss << ",\"request_id\":\"" << detail::json_escape(req.request_id) << "\"";
+        }
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    bool write_mesh_vertices(
+        const std::string& mesh_uuid,
+        const float* positions_xyz,
+        size_t vertex_count,
+        bool update_normals = true,
+        bool echo = false,
+        const std::string& request_id = {}
+    ) {
+        if (mesh_uuid.empty() || (vertex_count > 0 && positions_xyz == nullptr)) return false;
+        const size_t bytes = vertex_count * 3 * sizeof(float);
+        std::string shm_name;
+        size_t offset = 0;
+        size_t total_size = 0;
+        if (bytes > 0) {
+            if (!write_shm_.write(positions_xyz, bytes, shm_name, offset, total_size)) return false;
+        }
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_MESH_VERTICES\",\"mesh_uuid\":\""
+            << detail::json_escape(mesh_uuid) << "\",\"vertex_count\":" << vertex_count
+            << ",\"coordinates_bytes\":" << bytes
+            << ",\"update_normals\":" << (update_normals ? "true" : "false")
+            << ",\"echo\":" << (echo ? "true" : "false");
+        if (bytes > 0) {
+            oss << ",\"shared_memory\":{\"name\":\"" << detail::json_escape(shm_name)
+                << "\",\"offset\":" << offset << ",\"size\":" << bytes
+                << ",\"total_size\":" << total_size << "}";
+        }
+        if (!request_id.empty()) {
+            oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        }
+        oss << "}\n";
+        return send_command_line(oss.str());
     }
 
     void start(uint16_t pinned_port = 0) {
@@ -589,6 +811,29 @@ private:
             cb = on_update_;
         }
         if (cb) cb(rev);
+    }
+
+    void notify_write_ack(const WriteAck& ack) {
+        WriteAckCallback cb;
+        {
+            std::lock_guard lock(callback_mutex_);
+            cb = on_write_ack_;
+        }
+        if (cb) cb(ack);
+    }
+
+    bool send_command_line(const std::string& line) {
+        std::lock_guard lock(send_mutex_);
+        if (active_sock_ == INVALID_SOCKET) return false;
+        const char* ptr = line.data();
+        size_t remaining = line.size();
+        while (remaining > 0) {
+            const int sent = send(active_sock_, ptr, static_cast<int>(remaining), 0);
+            if (sent <= 0) return false;
+            ptr += sent;
+            remaining -= static_cast<size_t>(sent);
+        }
+        return true;
     }
 
     void apply_mesh_update(const detail::ParsedMessage& msg) {
@@ -698,6 +943,16 @@ private:
             notify_update(rev);
             return;
         }
+        if (msg.event == "WRITE_ACK") {
+            WriteAck ack;
+            ack.request_id = std::string(msg.request_id);
+            ack.command = std::string(msg.command);
+            ack.uuid = std::string(msg.uuid);
+            ack.error = std::string(msg.error);
+            ack.ok = msg.ok;
+            notify_write_ack(ack);
+            return;
+        }
         if (msg.event == "MESH_UPDATE") {
             apply_mesh_update(msg);
             return;
@@ -757,6 +1012,9 @@ private:
                 mat.metallic = static_cast<float>(msg.metallic);
                 mat.roughness = static_cast<float>(msg.roughness);
                 mat.use_nodes = msg.use_nodes;
+                mat.custom_properties_json = msg.custom_properties_json.empty()
+                    ? std::string("{}")
+                    : std::string(msg.custom_properties_json);
                 rev = ++scene_.revision;
             } else if (msg.event == "MATERIAL_DELETE" && !msg.material_uuid.empty()) {
                 scene_.materials.erase(std::string(msg.material_uuid));
@@ -865,6 +1123,10 @@ private:
             setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
             DWORD timeout_ms = 200;
             setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+            {
+                std::lock_guard lock(send_mutex_);
+                active_sock_ = sock;
+            }
             connected_.store(true, std::memory_order_release);
 
             std::string pending;
@@ -878,8 +1140,7 @@ private:
                     break;
                 }
                 if (snapshot_requested_.exchange(false, std::memory_order_acq_rel)) {
-                    const char req[] = "{\"event\":\"REQUEST_SNAPSHOT\"}\n";
-                    send(sock, req, static_cast<int>(sizeof(req) - 1), 0);
+                    send_command_line("{\"event\":\"REQUEST_SNAPSHOT\"}\n");
                 }
                 const int n = recv(sock, buf.data(), static_cast<int>(buf.size()), 0);
                 if (n == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT) continue;
@@ -895,6 +1156,10 @@ private:
             }
 
             connected_.store(false, std::memory_order_release);
+            {
+                std::lock_guard lock(send_mutex_);
+                active_sock_ = INVALID_SOCKET;
+            }
             shm_.close();
             closesocket(sock);
             uint64_t rev = 0;
@@ -925,8 +1190,12 @@ private:
     SessionInfo active_session_;
     size_t total_sessions_ = 0;
     detail::SharedMemoryView shm_;
+    detail::SharedMemoryWriter write_shm_;
+    std::mutex send_mutex_;
+    SOCKET active_sock_ = INVALID_SOCKET;
     std::mutex callback_mutex_;
     UpdateCallback on_update_;
+    WriteAckCallback on_write_ack_;
 };
 
 } // namespace adlivelink

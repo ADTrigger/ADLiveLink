@@ -33,8 +33,9 @@ Each active Blender instance writes `<pid>.json`:
 | `INSTANCE_UPDATE` | `object_uuid`, `source_uuid`, `mesh_uuid`, `is_instance`, `object_type`, `name`, `material_uuids`, `matrix_world` | None |
 | `OBJECT_TRANSFORM` | `object_uuid`, `matrix_world` | None |
 | `OBJECT_DELETE` | `object_uuid` | None |
-| `MATERIAL_UPDATE` | `material_uuid`, `name`, `base_color` (`float[4]`), `metallic`, `roughness`, `use_nodes` | None |
+| `MATERIAL_UPDATE` | `material_uuid`, `name`, `base_color` (`float[4]`), `metallic`, `roughness`, `use_nodes`, `custom_properties` (`dict`) | None |
 | `MATERIAL_DELETE` | `material_uuid` | None |
+| `WRITE_ACK` | `command`, `ok` (`bool`), `uuid`, optional `request_id`, optional `error` (sent only to requesting client) | None |
 | `LIGHT_UPDATE` | `object_uuid`, `data_uuid`, `name`, `light_type`, `color` (`float[3]`), `energy`, `matrix_world`, type-specific params | None |
 | `LIGHT_DELETE` | `object_uuid` | None |
 | `WORLD_UPDATE` | `world_uuid`, `name`, `color` (`float[3]`), `strength`, `environment_texture` | None |
@@ -43,6 +44,11 @@ Each active Blender instance writes `<pid>.json`:
 
 ## 3. Client Commands (Client -> Blender)
 - `{"event":"REQUEST_SNAPSHOT"}\n`: Request a full scene snapshot.
+- `{"event":"WRITE_MATERIAL_DATA","material_uuid":"...", ...}\n`: Write material properties and/or custom `IDProperty` entries back to a Blender `bpy.data.materials` datablock.
+  - Optional fields: `name`, `base_color` (`float[3..4]`), `metallic`, `roughness`, `use_nodes`, `custom_properties` (`dict`, set key to `null` to delete), `create_if_missing` (`bool`, default `false`), `echo` (`bool`, default `false` suppresses self-echo `MATERIAL_UPDATE`), `request_id` (`str`, requests `WRITE_ACK`).
+- `{"event":"WRITE_MESH_VERTICES","mesh_uuid":"...","vertex_count":V,"coordinates_bytes":V*12,"shared_memory":{"name":"...","offset":0,"size":V*12,"total_size":...}}\n`: Write contiguous `float32[V * 3]` vertex positions from a client-owned Windows named shared memory buffer directly into Blender's mesh `position` attribute buffer (`as_pointer()` + `memmove`, with `foreach_set` fallback).
+  - Optional fields: `update_normals` (`bool`, default `true`), `echo` (`bool`, default `false` suppresses self-echo `MESH_UPDATE`), `request_id` (`str`, requests `WRITE_ACK`).
+  - Rejected safely if the target mesh is currently in Edit Mode or if `vertex_count` mismatches.
 
 ## 4. `MESH_UPDATE` Shared Memory Binary Layout
 Starting at `shared_memory.offset`, all sections are packed contiguously in little-endian order:

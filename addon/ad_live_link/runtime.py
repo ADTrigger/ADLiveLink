@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import sys
 from time import perf_counter
 from uuid import uuid4
@@ -27,9 +28,10 @@ from .extractor import (
     object_material_uuids,
 )
 from .session_registry import remove_session, write_session
-from .transport import ControlChannel, SharedMemoryRingBuffer
+from .transport import ControlChannel, IncomingSharedMemoryCache, SharedMemoryRingBuffer
 from .uuid_registry import UUID_PROPERTY, build_uuid_owners, ensure_all_uuids, ensure_unique_uuid
 from .view_state import collect_view_state_if_changed
+from .writer import apply_material_write, apply_mesh_vertices_write
 
 
 def _build_win32_ime_probe():
@@ -87,6 +89,9 @@ class LiveLinkRuntime:
     def __init__(self):
         self.ring = None
         self.control = None
+        self._incoming_shm = IncomingSharedMemoryCache()
+        self._deferred_commands = []
+        self._suppressed_mesh_echoes: dict[int, float] = {}
         self._registered = False
         self._known_instances = {}
         self._instance_meshes = {}
@@ -247,6 +252,9 @@ class LiveLinkRuntime:
         _remove_handler(bpy.app.handlers.redo_pre, on_undo_redo_pre)
         _remove_handler(bpy.app.handlers.redo_post, on_undo_redo_post)
         remove_session()
+        self._incoming_shm.close_all()
+        self._deferred_commands.clear()
+        self._suppressed_mesh_echoes.clear()
         self.control.stop()
         self.ring.close()
         self.control = None
@@ -295,6 +303,12 @@ class LiveLinkRuntime:
         in_non_object_mode = mode_category != "OBJECT"
         in_sculpt_mode = mode_category == "SCULPT"
         active_obj = getattr(bpy.context, "active_object", None) if in_sculpt_mode else None
+        now = perf_counter()
+        if self._suppressed_mesh_echoes:
+            expired = [ptr for ptr, deadline in self._suppressed_mesh_echoes.items() if deadline < now]
+            for ptr in expired:
+                self._suppressed_mesh_echoes.pop(ptr, None)
+        consumed_mesh_echoes = set()
         for update in depsgraph.updates:
             data_block = getattr(update.id, "original", update.id)
             if isinstance(data_block, (bpy.types.Scene, bpy.types.Collection)):
@@ -313,8 +327,12 @@ class LiveLinkRuntime:
                 self._dirty_scene_objects = True
             if isinstance(data_block, (bpy.types.Mesh, bpy.types.Curve, bpy.types.MetaBall)):
                 if update.is_updated_geometry or in_sculpt_mode:
-                    for object_uuid in self._mesh_users.get(data_block.as_pointer(), ()):
-                        self._record_pending_source(object_uuid, geometry=True)
+                    mesh_ptr = data_block.as_pointer()
+                    if mesh_ptr in self._suppressed_mesh_echoes:
+                        consumed_mesh_echoes.add(mesh_ptr)
+                    else:
+                        for object_uuid in self._mesh_users.get(mesh_ptr, ()):
+                            self._record_pending_source(object_uuid, geometry=True)
             if isinstance(data_block, bpy.types.Object):
                 if data_block.type == "LIGHT":
                     self._dirty_lights = True
@@ -325,9 +343,13 @@ class LiveLinkRuntime:
                         self._structure_dirty = True
                     else:
                         if update.is_updated_geometry or (in_sculpt_mode and data_block == active_obj):
-                            self._record_pending_source(object_uuid, geometry=True)
-                            if data_block.is_instancer or (not in_non_object_mode and data_block.modifiers):
-                                self._structure_dirty = True
+                            data_ptr = data_block.data.as_pointer() if data_block.data is not None else 0
+                            if data_ptr and data_ptr in self._suppressed_mesh_echoes:
+                                consumed_mesh_echoes.add(data_ptr)
+                            else:
+                                self._record_pending_source(object_uuid, geometry=True)
+                                if data_block.is_instancer or (not in_non_object_mode and data_block.modifiers):
+                                    self._structure_dirty = True
                         elif update.is_updated_transform:
                             self._record_pending_source(object_uuid, transform=True)
                         if update.is_updated_shading:
@@ -342,6 +364,8 @@ class LiveLinkRuntime:
                         geometry=bool(update.is_updated_geometry),
                         transform=bool(update.is_updated_transform),
                     )
+        for ptr in consumed_mesh_echoes:
+            self._suppressed_mesh_echoes.pop(ptr, None)
 
     def _record_pending_source(self, object_uuid, geometry=False, transform=False):
         flags = self._pending_source_updates.get(object_uuid)
@@ -632,6 +656,19 @@ class LiveLinkRuntime:
             published = self._sync_non_mesh_objects(depsgraph, scene, full_snapshot=False) or published
         return published
 
+    @staticmethod
+    def _material_signature(payload: dict) -> tuple:
+        custom_props = payload.get("custom_properties") or {}
+        custom_json = json.dumps(custom_props, sort_keys=True, separators=(",", ":")) if custom_props else ""
+        return (
+            payload["name"],
+            tuple(payload["base_color"]),
+            payload["metallic"],
+            payload["roughness"],
+            payload["use_nodes"],
+            custom_json,
+        )
+
     def _sync_materials(self, full_snapshot=False) -> bool:
         published = False
         current = {}
@@ -639,13 +676,7 @@ class LiveLinkRuntime:
             ensure_unique_uuid(material, self._uuid_owners)
             payload = collect_material_update(material)
             mat_uuid = payload["material_uuid"]
-            sig = (
-                payload["name"],
-                tuple(payload["base_color"]),
-                payload["metallic"],
-                payload["roughness"],
-                payload["use_nodes"],
-            )
+            sig = self._material_signature(payload)
             current[mat_uuid] = sig
             if full_snapshot or self._known_materials.get(mat_uuid) != sig:
                 self.control.publish(payload)
@@ -938,15 +969,63 @@ class LiveLinkRuntime:
         self._last_view_signature = signature
         return True
 
+    def _send_write_ack(self, client, command: dict, ok: bool, error: str, target_uuid: str) -> None:
+        request_id = command.get("request_id")
+        if request_id is None and not command.get("ack", False):
+            return
+        ack = {
+            "event": "WRITE_ACK",
+            "command": command.get("event", ""),
+            "ok": bool(ok),
+            "uuid": target_uuid,
+        }
+        if request_id is not None:
+            ack["request_id"] = str(request_id)
+        if error:
+            ack["error"] = error
+        self.control.send_to_client(client, ack)
+
+    def _process_write_commands(self) -> bool:
+        if not self._deferred_commands:
+            return False
+        batch = self._deferred_commands
+        self._deferred_commands = []
+        did_write = False
+        for client, command in batch:
+            event = command.get("event")
+            if event == "WRITE_MATERIAL_DATA":
+                ok, error, material, mat_uuid = apply_material_write(command, self._uuid_owners)
+                if ok and material is not None:
+                    did_write = True
+                    if not command.get("echo", False):
+                        payload = collect_material_update(material)
+                        self._known_materials[mat_uuid] = self._material_signature(payload)
+                self._send_write_ack(client, command, ok, error, mat_uuid)
+            elif event == "WRITE_MESH_VERTICES":
+                ok, error, mesh, mesh_uuid = apply_mesh_vertices_write(
+                    command, self._incoming_shm, client_key=client
+                )
+                if ok and mesh is not None:
+                    did_write = True
+                    if not command.get("echo", False):
+                        self._suppressed_mesh_echoes[mesh.as_pointer()] = perf_counter() + 0.25
+                self._send_write_ack(client, command, ok, error, mesh_uuid)
+        return did_write
+
     def timer_tick(self):
         if not self._registered or self.control is None:
             self._timer_registered = False
             return None
-        command = self.control.next_command()
+        for disconnected in self.control.pop_disconnected_clients():
+            self._incoming_shm.release_owner(disconnected)
+        client, command = self.control.next_command_with_client()
         while command is not None:
-            if command.get("event") == "REQUEST_SNAPSHOT":
+            event = command.get("event")
+            if event == "REQUEST_SNAPSHOT":
                 self._snapshot_pending = True
-            command = self.control.next_command()
+            elif event in {"WRITE_MATERIAL_DATA", "WRITE_MESH_VERTICES"}:
+                self._deferred_commands.append((client, command))
+            client, command = self.control.next_command_with_client()
         if self._history_transition:
             return 0.02
         # Defer depsgraph evaluation, IDProperty writes, and UI inspection while a text box / IME session is active.
@@ -955,6 +1034,9 @@ class LiveLinkRuntime:
         scene = getattr(bpy.context, "scene", None)
         if scene is None:
             return 0.02
+        did_write = self._process_write_commands()
+        if did_write:
+            self._last_activity_time = perf_counter()
         if not self._is_sync_mode_allowed():
             self._object_mode_active = False
             self._pending_source_updates.clear()
