@@ -55,6 +55,136 @@ def _camera_state(camera_object, source: str, scene) -> dict:
     }
 
 
+def apply_view_state_write(command: dict, scene) -> tuple[bool, str, object | None, str]:
+    """Apply WRITE_VIEW_STATE: drive Blender's native 3D viewport from an external camera.
+
+    This lets the external viewer control Blender (the reverse of the VIEW_UPDATE
+    stream). The viewport's ``region_3d`` is updated natively: in camera view the
+    active scene camera object is transformed so that the viewport shows exactly
+    the requested pose; in free view the viewport matrix is set directly.
+
+    Accepted fields:
+      - ``matrix_world``: 16-float row-major camera world matrix (required).
+      - ``set_camera_view``: when true and a scene camera exists, switch the
+        viewport(s) to camera view (``view_perspective == "CAMERA"``) so the
+        result is visible no matter what view mode the user was in.
+      - ``update_camera_data``: also apply lens/clip/ortho when in camera view.
+      - ``lens_mm``, ``sensor_width_mm``, ``ortho_scale``, ``clip_start``,
+        ``clip_end``, ``projection`` ("PERSP"/"ORTHO").
+    """
+
+    matrix_values = command.get("matrix_world")
+    if not isinstance(matrix_values, (list, tuple)) or len(matrix_values) != 16:
+        return False, "matrix_world must be a 16-element float array", None, ""
+    try:
+        from mathutils import Matrix
+
+        matrix_world = Matrix(
+            (
+                [float(value) for value in matrix_values[0:4]],
+                [float(value) for value in matrix_values[4:8]],
+                [float(value) for value in matrix_values[8:12]],
+                [float(value) for value in matrix_values[12:16]],
+            )
+        )
+    except (TypeError, ValueError) as exc:
+        return False, f"Invalid matrix_world: {exc}", None, ""
+
+    scene = scene or getattr(bpy.context, "scene", None)
+    if scene is None:
+        return False, "No active scene", None, ""
+
+    window_manager = getattr(bpy.context, "window_manager", None)
+    region_3ds = []
+    if window_manager is not None:
+        for window in window_manager.windows:
+            screen = getattr(window, "screen", None)
+            if screen is None:
+                continue
+            for area in screen.areas:
+                if area.type != "VIEW_3D":
+                    continue
+                space = area.spaces.active
+                region_3d = getattr(space, "region_3d", None) if space is not None else None
+                if region_3d is not None and space is not None:
+                    region_3ds.append((space, region_3d))
+
+    set_camera_view = bool(command.get("set_camera_view", True))
+    update_camera_data = bool(command.get("update_camera_data", True))
+    camera_object = scene.camera
+    touched = None
+    touched_uuid = ""
+
+    # Path A: a scene camera exists and we're in (or switching to) camera view.
+    in_camera_view = any(r3d.view_perspective == "CAMERA" for _space, r3d in region_3ds)
+    use_camera_object = camera_object is not None and (
+        set_camera_view or not region_3ds or in_camera_view
+    )
+
+    if use_camera_object:
+        camera_object.matrix_world = matrix_world
+        camera = camera_object.data
+        if update_camera_data:
+            projection = str(command.get("projection") or "").upper()
+            if projection in {"PERSP", "ORTHO"}:
+                camera.type = projection
+            if command.get("lens_mm") is not None:
+                camera.lens = float(command["lens_mm"])
+            if command.get("sensor_width_mm") is not None:
+                camera.sensor_width = float(command["sensor_width_mm"])
+            if command.get("ortho_scale") is not None and float(command["ortho_scale"]) > 0.0:
+                camera.ortho_scale = float(command["ortho_scale"])
+            if command.get("clip_start") is not None:
+                camera.clip_start = float(command["clip_start"])
+            if command.get("clip_end") is not None:
+                camera.clip_end = float(command["clip_end"])
+        if set_camera_view:
+            for _space, region_3d in region_3ds:
+                if region_3d.view_perspective != "CAMERA":
+                    region_3d.view_perspective = "CAMERA"
+        camera.update_tag()
+        camera_object.update_tag()
+        touched = camera_object
+        try:
+            touched_uuid = camera_object.get("ad_live_link_uuid") or ""
+        except (AttributeError, TypeError):
+            touched_uuid = ""
+        if region_3ds:
+            return True, "", touched, touched_uuid
+
+    # Path B: no usable camera object — set the free-view region matrix directly.
+    if not region_3ds:
+        return False, "No 3D viewport and no scene camera to control", touched, touched_uuid
+
+    try:
+        view_matrix = matrix_world.inverted()
+    except ValueError as exc:
+        return False, f"Cannot invert camera matrix: {exc}", touched, touched_uuid
+
+    for space, region_3d in region_3ds:
+        region_3d.view_matrix = view_matrix
+        if update_camera_data:
+            if command.get("lens_mm") is not None:
+                space.lens = float(command["lens_mm"])
+            if command.get("clip_start") is not None:
+                space.clip_start = float(command["clip_start"])
+            if command.get("clip_end") is not None:
+                space.clip_end = float(command["clip_end"])
+            projection = str(command.get("projection") or "").upper()
+            if command.get("ortho_scale") is not None and float(command["ortho_scale"]) > 0.0:
+                # Free view has no ortho_scale field; encode it through view_distance.
+                try:
+                    region_3d.view_distance = float(command["ortho_scale"]) * 0.5
+                except (AttributeError, TypeError):
+                    pass
+            if projection == "ORTHO" and region_3d.view_perspective != "ORTHO":
+                if region_3d.view_perspective == "PERSP":
+                    region_3d.view_perspective = "ORTHO"
+            elif projection == "PERSP" and region_3d.view_perspective == "ORTHO":
+                region_3d.view_perspective = "PERSP"
+    return True, "", touched, touched_uuid
+
+
 def collect_view_state_if_changed(scene, last_signature: tuple | None = None) -> tuple[tuple | None, dict | None]:
     """Short-circuit before matrix inversion and dict allocation when the view has not changed."""
 

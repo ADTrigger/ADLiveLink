@@ -107,7 +107,88 @@ struct WriteAck {
     std::string command;
     std::string uuid;
     std::string error;
+    std::string result_json;  // Raw JSON of the ack "result" field (empty if absent)
+    std::string stdout_text;  // Captured stdout from EXEC_PYTHON
     bool ok = false;
+};
+
+struct MeshDataWrite {
+    std::string mesh_uuid;
+    std::optional<std::string> name;
+    const float* positions_xyz = nullptr; // V * 3
+    size_t vertex_count = 0;
+    const uint32_t* indices = nullptr;    // T * 3
+    size_t index_count = 0;
+    const int32_t* material_indices = nullptr; // Optional T
+    const float* uvs = nullptr;                // Optional (T * 3) * 2
+    std::string custom_properties_json;
+    bool create_if_missing = false;
+    bool create_object = false;
+    std::string object_uuid;
+    std::string object_name;
+    std::optional<Mat4> matrix_world;
+    bool echo = false;
+    std::string request_id;
+};
+
+struct ObjectTransformWrite {
+    std::string object_uuid;
+    std::optional<std::string> name;
+    std::optional<Mat4> matrix_world;
+    std::optional<std::vector<std::string>> material_uuids;
+    std::string custom_properties_json;
+    bool echo = false;
+    std::string request_id;
+};
+
+struct LightWrite {
+    std::string object_uuid;
+    std::optional<std::string> data_uuid;
+    std::optional<std::string> name;
+    std::optional<std::string> light_type; // POINT / SUN / SPOT / AREA
+    std::optional<Vec3> color;
+    std::optional<float> energy;
+    std::optional<Mat4> matrix_world;
+    std::optional<float> shadow_soft_size;
+    std::optional<float> angle;
+    std::optional<float> spot_size;
+    std::optional<float> spot_blend;
+    std::optional<std::string> shape; // SQUARE / RECTANGLE / DISK / ELLIPSE
+    std::optional<float> size;
+    std::optional<float> size_y;
+    std::string custom_properties_json;
+    bool create_if_missing = false;
+    bool echo = false;
+    std::string request_id;
+};
+
+struct WorldWrite {
+    std::string world_uuid; // Empty targets active scene world
+    std::optional<std::string> name;
+    std::optional<Vec3> color;
+    std::optional<float> strength;
+    std::optional<std::string> environment_texture; // Empty string unlinks environment texture
+    std::string custom_properties_json;
+    bool echo = false;
+    std::string request_id;
+};
+
+struct CameraWrite {
+    std::string object_uuid;
+    std::optional<std::string> data_uuid;
+    std::optional<std::string> name;
+    std::optional<Mat4> matrix_world;
+    std::optional<std::string> camera_type; // PERSP / ORTHO / PANO
+    std::optional<float> lens_mm;
+    std::optional<float> sensor_width_mm;
+    std::optional<float> ortho_scale;
+    std::optional<float> clip_start;
+    std::optional<float> clip_end;
+    bool set_active = false;
+    std::string custom_properties_json;
+    bool create_if_missing = false;
+    bool echo = false;
+    std::string request_id;
 };
 
 struct LightData {
@@ -284,6 +365,44 @@ inline bool read_json_string_array(const char*& p, const char* end, std::vector<
     return false;
 }
 
+inline std::string json_unescape(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        const char c = in[i];
+        if (c != '\\' || i + 1 >= in.size()) { out.push_back(c); continue; }
+        const char n = in[++i];
+        switch (n) {
+            case 'n': out.push_back('\n'); break;
+            case 't': out.push_back('\t'); break;
+            case 'r': out.push_back('\r'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'u': {
+                if (i + 4 < in.size()) {
+                    unsigned cp = static_cast<unsigned>(std::strtoul(std::string(in.substr(i + 1, 4)).c_str(), nullptr, 16));
+                    i += 4;
+                    if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                    else if (cp < 0x800) { out.push_back(static_cast<char>(0xC0 | (cp >> 6))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+                    else { out.push_back(static_cast<char>(0xE0 | (cp >> 12))); out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+                }
+                break;
+            }
+            default: out.push_back(n); break;
+        }
+    }
+    return out;
+}
+
+inline void write_json_mat4(std::ostringstream& oss, const Mat4& m) {
+    oss << "[";
+    for (size_t i = 0; i < 16; ++i) {
+        if (i > 0) oss << ",";
+        oss << m[i];
+    }
+    oss << "]";
+}
+
 inline std::string json_escape(std::string_view input) {
     std::string out;
     out.reserve(input.size() + 8);
@@ -442,6 +561,8 @@ struct ParsedMessage {
     std::string_view command;
     std::string_view uuid;
     std::string_view error;
+    std::string_view result_json;
+    std::string_view stdout_text;
     bool ok = false;
     Mat4 matrix_world = identity_mat4();
     bool has_matrix = false;
@@ -497,6 +618,15 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
         skip_ws(p, end);
         if (p >= end) return;
 
+        if (key == "result") {
+            const char* value_start = p;
+            skip_json_value(p, end);
+            msg.result_json = std::string_view(value_start, static_cast<size_t>(p - value_start));
+            skip_ws(p, end);
+            if (p < end && *p == ',') ++p;
+            continue;
+        }
+
         if (*p == '{') {
             if (key == "custom_properties") {
                 const char* obj_start = p;
@@ -536,6 +666,7 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
             else if (key == "command") msg.command = val;
             else if (key == "uuid") msg.uuid = val;
             else if (key == "error") msg.error = val;
+            else if (key == "stdout") msg.stdout_text = val;
         } else if (*p == 't' || *p == 'f') {
             const bool val = (*p == 't');
             skip_json_value(p, end);
@@ -766,6 +897,288 @@ public:
         return send_command_line(oss.str());
     }
 
+    bool write_mesh_data(const MeshDataWrite& req) {
+        if (req.mesh_uuid.empty() && !req.create_if_missing) return false;
+        if ((req.index_count % 3) != 0) return false;
+        if (req.vertex_count > 0 && req.positions_xyz == nullptr) return false;
+        if (req.index_count > 0 && req.indices == nullptr) return false;
+        const size_t tri_count = req.index_count / 3;
+        const size_t co_bytes = req.vertex_count * 3 * sizeof(float);
+        const size_t idx_bytes = req.index_count * sizeof(uint32_t);
+        const size_t mat_idx_bytes = (req.material_indices != nullptr && tri_count > 0) ? tri_count * sizeof(int32_t) : 0;
+        const size_t uv_bytes = (req.uvs != nullptr && req.index_count > 0) ? req.index_count * 2 * sizeof(float) : 0;
+        const size_t total_payload = co_bytes + idx_bytes + mat_idx_bytes + uv_bytes;
+
+        std::string shm_name;
+        size_t offset = 0;
+        size_t total_size = 0;
+        if (total_payload > 0) {
+            std::vector<std::byte> packed(total_payload);
+            size_t pos = 0;
+            if (co_bytes > 0) { std::memcpy(packed.data() + pos, req.positions_xyz, co_bytes); pos += co_bytes; }
+            if (idx_bytes > 0) { std::memcpy(packed.data() + pos, req.indices, idx_bytes); pos += idx_bytes; }
+            if (mat_idx_bytes > 0) { std::memcpy(packed.data() + pos, req.material_indices, mat_idx_bytes); pos += mat_idx_bytes; }
+            if (uv_bytes > 0) { std::memcpy(packed.data() + pos, req.uvs, uv_bytes); }
+            if (!write_shm_.write(packed.data(), total_payload, shm_name, offset, total_size)) return false;
+        }
+
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_MESH_DATA\",\"mesh_uuid\":\"" << detail::json_escape(req.mesh_uuid)
+            << "\",\"vertex_count\":" << req.vertex_count
+            << ",\"index_count\":" << req.index_count
+            << ",\"coordinates_bytes\":" << co_bytes
+            << ",\"indices_bytes\":" << idx_bytes
+            << ",\"material_indices_bytes\":" << mat_idx_bytes
+            << ",\"uvs_bytes\":" << uv_bytes;
+        if (req.name.has_value()) oss << ",\"name\":\"" << detail::json_escape(*req.name) << "\"";
+        if (total_payload > 0) {
+            oss << ",\"shared_memory\":{\"name\":\"" << detail::json_escape(shm_name)
+                << "\",\"offset\":" << offset << ",\"size\":" << total_payload
+                << ",\"total_size\":" << total_size << "}";
+        }
+        if (!req.custom_properties_json.empty()) oss << ",\"custom_properties\":" << req.custom_properties_json;
+        if (req.create_if_missing) oss << ",\"create_if_missing\":true";
+        if (req.create_object) oss << ",\"create_object\":true";
+        if (!req.object_uuid.empty()) oss << ",\"object_uuid\":\"" << detail::json_escape(req.object_uuid) << "\"";
+        if (!req.object_name.empty()) oss << ",\"object_name\":\"" << detail::json_escape(req.object_name) << "\"";
+        if (req.matrix_world.has_value()) { oss << ",\"matrix_world\":"; detail::write_json_mat4(oss, *req.matrix_world); }
+        if (req.echo) oss << ",\"echo\":true";
+        if (!req.request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(req.request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    bool write_object_transform(const ObjectTransformWrite& req) {
+        if (req.object_uuid.empty()) return false;
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_OBJECT_TRANSFORM\",\"object_uuid\":\"" << detail::json_escape(req.object_uuid) << "\"";
+        if (req.name.has_value()) oss << ",\"name\":\"" << detail::json_escape(*req.name) << "\"";
+        if (req.matrix_world.has_value()) { oss << ",\"matrix_world\":"; detail::write_json_mat4(oss, *req.matrix_world); }
+        if (req.material_uuids.has_value()) {
+            oss << ",\"material_uuids\":[";
+            for (size_t i = 0; i < req.material_uuids->size(); ++i) {
+                if (i > 0) oss << ",";
+                const auto& m = (*req.material_uuids)[i];
+                if (m.empty()) oss << "null";
+                else oss << "\"" << detail::json_escape(m) << "\"";
+            }
+            oss << "]";
+        }
+        if (!req.custom_properties_json.empty()) oss << ",\"custom_properties\":" << req.custom_properties_json;
+        if (req.echo) oss << ",\"echo\":true";
+        if (!req.request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(req.request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    bool write_light(const LightWrite& req) {
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_LIGHT_DATA\",\"object_uuid\":\"" << detail::json_escape(req.object_uuid) << "\"";
+        if (req.data_uuid.has_value()) oss << ",\"data_uuid\":\"" << detail::json_escape(*req.data_uuid) << "\"";
+        if (req.name.has_value()) oss << ",\"name\":\"" << detail::json_escape(*req.name) << "\"";
+        if (req.light_type.has_value()) oss << ",\"light_type\":\"" << detail::json_escape(*req.light_type) << "\"";
+        if (req.color.has_value()) {
+            const auto& c = *req.color;
+            oss << ",\"color\":[" << c[0] << "," << c[1] << "," << c[2] << "]";
+        }
+        if (req.energy.has_value()) oss << ",\"energy\":" << *req.energy;
+        if (req.matrix_world.has_value()) { oss << ",\"matrix_world\":"; detail::write_json_mat4(oss, *req.matrix_world); }
+        if (req.shadow_soft_size.has_value()) oss << ",\"shadow_soft_size\":" << *req.shadow_soft_size;
+        if (req.angle.has_value()) oss << ",\"angle\":" << *req.angle;
+        if (req.spot_size.has_value()) oss << ",\"spot_size\":" << *req.spot_size;
+        if (req.spot_blend.has_value()) oss << ",\"spot_blend\":" << *req.spot_blend;
+        if (req.shape.has_value()) oss << ",\"shape\":\"" << detail::json_escape(*req.shape) << "\"";
+        if (req.size.has_value()) oss << ",\"size\":" << *req.size;
+        if (req.size_y.has_value()) oss << ",\"size_y\":" << *req.size_y;
+        if (!req.custom_properties_json.empty()) oss << ",\"custom_properties\":" << req.custom_properties_json;
+        if (req.create_if_missing) oss << ",\"create_if_missing\":true";
+        if (req.echo) oss << ",\"echo\":true";
+        if (!req.request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(req.request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    bool write_world(const WorldWrite& req) {
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_WORLD_DATA\"";
+        if (!req.world_uuid.empty()) oss << ",\"world_uuid\":\"" << detail::json_escape(req.world_uuid) << "\"";
+        if (req.name.has_value()) oss << ",\"name\":\"" << detail::json_escape(*req.name) << "\"";
+        if (req.color.has_value()) {
+            const auto& c = *req.color;
+            oss << ",\"color\":[" << c[0] << "," << c[1] << "," << c[2] << "]";
+        }
+        if (req.strength.has_value()) oss << ",\"strength\":" << *req.strength;
+        if (req.environment_texture.has_value()) {
+            if (req.environment_texture->empty()) oss << ",\"environment_texture\":null";
+            else oss << ",\"environment_texture\":\"" << detail::json_escape(*req.environment_texture) << "\"";
+        }
+        if (!req.custom_properties_json.empty()) oss << ",\"custom_properties\":" << req.custom_properties_json;
+        if (req.echo) oss << ",\"echo\":true";
+        if (!req.request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(req.request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    bool write_camera(const CameraWrite& req) {
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_CAMERA_DATA\",\"object_uuid\":\"" << detail::json_escape(req.object_uuid) << "\"";
+        if (req.data_uuid.has_value()) oss << ",\"data_uuid\":\"" << detail::json_escape(*req.data_uuid) << "\"";
+        if (req.name.has_value()) oss << ",\"name\":\"" << detail::json_escape(*req.name) << "\"";
+        if (req.matrix_world.has_value()) { oss << ",\"matrix_world\":"; detail::write_json_mat4(oss, *req.matrix_world); }
+        if (req.camera_type.has_value()) oss << ",\"camera_type\":\"" << detail::json_escape(*req.camera_type) << "\"";
+        if (req.lens_mm.has_value()) oss << ",\"lens_mm\":" << *req.lens_mm;
+        if (req.sensor_width_mm.has_value()) oss << ",\"sensor_width_mm\":" << *req.sensor_width_mm;
+        if (req.ortho_scale.has_value()) oss << ",\"ortho_scale\":" << *req.ortho_scale;
+        if (req.clip_start.has_value()) oss << ",\"clip_start\":" << *req.clip_start;
+        if (req.clip_end.has_value()) oss << ",\"clip_end\":" << *req.clip_end;
+        if (req.set_active) oss << ",\"set_active\":true";
+        if (!req.custom_properties_json.empty()) oss << ",\"custom_properties\":" << req.custom_properties_json;
+        if (req.create_if_missing) oss << ",\"create_if_missing\":true";
+        if (req.echo) oss << ",\"echo\":true";
+        if (!req.request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(req.request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    bool write_frame(int frame, const std::string& request_id = {}) {
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_FRAME\",\"frame\":" << frame;
+        if (!request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    bool write_custom_properties(
+        const std::string& target_type,
+        const std::string& uuid,
+        const std::string& custom_properties_json,
+        bool echo = false,
+        const std::string& request_id = {}
+    ) {
+        if (target_type.empty() || custom_properties_json.empty()) return false;
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_CUSTOM_PROPERTIES\",\"target_type\":\"" << detail::json_escape(target_type)
+            << "\",\"uuid\":\"" << detail::json_escape(uuid)
+            << "\",\"custom_properties\":" << custom_properties_json;
+        if (echo) oss << ",\"echo\":true";
+        if (!request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    bool write_text_block(
+        const std::string& name,
+        const std::string& text,
+        bool append = false,
+        const std::string& text_uuid = {},
+        const std::string& request_id = {}
+    ) {
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_TEXT_BLOCK\",\"name\":\"" << detail::json_escape(name)
+            << "\",\"text\":\"" << detail::json_escape(text)
+            << "\",\"append\":" << (append ? "true" : "false");
+        if (!text_uuid.empty()) oss << ",\"text_uuid\":\"" << detail::json_escape(text_uuid) << "\"";
+        if (!request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    // Stores raw bytes as an ID property (key) on any datablock via shared memory (persisted in the .blend).
+    bool write_binary_blob(
+        const std::string& target_type,
+        const std::string& uuid,
+        const std::string& key,
+        const void* data,
+        size_t size,
+        const std::string& request_id = {},
+        const std::string& target_name = {}
+    ) {
+        if (target_type.empty() || key.empty() || (size > 0 && data == nullptr)) return false;
+        std::string shm_name;
+        size_t offset = 0;
+        size_t total_size = 0;
+        if (size > 0 && !write_shm_.write(data, size, shm_name, offset, total_size)) return false;
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_BINARY_BLOB\",\"target_type\":\"" << detail::json_escape(target_type)
+            << "\",\"uuid\":\"" << detail::json_escape(uuid)
+            << "\",\"key\":\"" << detail::json_escape(key) << "\",\"size\":" << size;
+        if (!target_name.empty()) oss << ",\"target_name\":\"" << detail::json_escape(target_name) << "\"";
+        if (size > 0) {
+            oss << ",\"shared_memory\":{\"name\":\"" << detail::json_escape(shm_name)
+                << "\",\"offset\":" << offset << ",\"size\":" << size
+                << ",\"total_size\":" << total_size << "}";
+        }
+        if (!request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    // value_json is a raw JSON value, e.g. "3", "[1,2,3]", "\"text\"" or {"$ref":{"target_type":"WORLD","uuid":"..."}}.
+    bool write_rna_property(
+        const std::string& target_type,
+        const std::string& uuid,
+        const std::string& data_path,
+        const std::string& value_json,
+        const std::string& request_id = {},
+        const std::string& target_name = {}
+    ) {
+        if (target_type.empty() || data_path.empty() || value_json.empty()) return false;
+        std::ostringstream oss;
+        oss << "{\"event\":\"WRITE_RNA_PROPERTY\",\"target_type\":\"" << detail::json_escape(target_type)
+            << "\",\"uuid\":\"" << detail::json_escape(uuid)
+            << "\",\"data_path\":\"" << detail::json_escape(data_path)
+            << "\",\"value\":" << value_json;
+        if (!target_name.empty()) oss << ",\"target_name\":\"" << detail::json_escape(target_name) << "\"";
+        if (!request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    // The value is returned in WriteAck::result_json.
+    bool read_rna_property(
+        const std::string& target_type,
+        const std::string& uuid,
+        const std::string& data_path,
+        const std::string& request_id = {},
+        const std::string& target_name = {}
+    ) {
+        if (target_type.empty() || data_path.empty()) return false;
+        std::ostringstream oss;
+        oss << "{\"event\":\"READ_RNA_PROPERTY\",\"target_type\":\"" << detail::json_escape(target_type)
+            << "\",\"uuid\":\"" << detail::json_escape(uuid)
+            << "\",\"data_path\":\"" << detail::json_escape(data_path) << "\"";
+        if (!target_name.empty()) oss << ",\"target_name\":\"" << detail::json_escape(target_name) << "\"";
+        if (!request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    // Requires "Allow remote script execution" to be enabled in Blender's ADLiveLink panel.
+    // The script may use bpy, args, scene, payload and assign `result` (returned in WriteAck::result_json).
+    bool exec_python(
+        const std::string& code,
+        const std::string& args_json = "null",
+        const std::string& request_id = {}
+    ) {
+        if (code.empty()) return false;
+        std::ostringstream oss;
+        oss << "{\"event\":\"EXEC_PYTHON\",\"code\":\"" << detail::json_escape(code)
+            << "\",\"args\":" << (args_json.empty() ? std::string("null") : args_json);
+        if (!request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    bool delete_datablock(const std::string& target_type, const std::string& uuid, const std::string& request_id = {}) {
+        if (target_type.empty() || uuid.empty()) return false;
+        std::ostringstream oss;
+        oss << "{\"event\":\"DELETE_DATABLOCK\",\"target_type\":\"" << detail::json_escape(target_type)
+            << "\",\"uuid\":\"" << detail::json_escape(uuid) << "\"";
+        if (!request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
     void start(uint16_t pinned_port = 0) {
         if (running_.exchange(true)) return;
         pinned_port_ = pinned_port;
@@ -948,7 +1361,9 @@ private:
             ack.request_id = std::string(msg.request_id);
             ack.command = std::string(msg.command);
             ack.uuid = std::string(msg.uuid);
-            ack.error = std::string(msg.error);
+            ack.error = detail::json_unescape(msg.error);
+            ack.result_json = std::string(msg.result_json);
+            ack.stdout_text = detail::json_unescape(msg.stdout_text);
             ack.ok = msg.ok;
             notify_write_ack(ack);
             return;

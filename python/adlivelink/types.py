@@ -65,6 +65,8 @@ class WriteAck:
     uuid: str = ""
     request_id: str = ""
     error: str = ""
+    result: Any = None
+    stdout: str = ""
 
 
 @dataclass(slots=True)

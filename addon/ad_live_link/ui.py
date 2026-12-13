@@ -10,6 +10,7 @@ SYNC_EDIT_MODE_PROP = "live_link_sync_edit_mode"
 SYNC_SCULPT_MODE_PROP = "live_link_sync_sculpt_mode"
 SYNC_POSE_MODE_PROP = "live_link_sync_pose_mode"
 SYNC_OTHER_MODES_PROP = "live_link_sync_other_modes"
+ALLOW_EXEC_PYTHON_PROP = "live_link_allow_exec_python"
 
 _MODE_PROPS = (
     (
@@ -44,6 +45,7 @@ def _sync_runtime_flags_from_wm(wm) -> None:
         pose=bool(getattr(wm, SYNC_POSE_MODE_PROP, False)),
         other=bool(getattr(wm, SYNC_OTHER_MODES_PROP, False)),
     )
+    runtime.allow_exec_python = bool(getattr(wm, ALLOW_EXEC_PYTHON_PROP, False))
 
 
 def _on_sync_mode_update(self, _context):
@@ -66,6 +68,11 @@ class VIEW3D_PT_live_link(bpy.types.Panel):
         col = layout.column(align=True)
         for prop_name, label, _desc in _MODE_PROPS:
             col.prop(wm, prop_name, text=label)
+        box = layout.box()
+        box.label(text="高级 / 安全", icon="ERROR")
+        box.prop(wm, ALLOW_EXEC_PYTHON_PROP, text="允许远程执行脚本")
+        if getattr(wm, ALLOW_EXEC_PYTHON_PROP, False):
+            box.label(text="本地客户端可在此 Blender 内运行任意 Python!", icon="CANCEL")
 
 
 def register_ui():
@@ -80,6 +87,16 @@ def register_ui():
                 update=_on_sync_mode_update,
             ),
         )
+    setattr(
+        bpy.types.WindowManager,
+        ALLOW_EXEC_PYTHON_PROP,
+        bpy.props.BoolProperty(
+            name="允许远程执行脚本",
+            description="允许已连接的本地 ADLiveLink 客户端通过 EXEC_PYTHON 在 Blender 主线程运行任意 Python 脚本（默认关闭，仅在信任环境开启）",
+            default=False,
+            update=_on_sync_mode_update,
+        ),
+    )
     bpy.utils.register_class(VIEW3D_PT_live_link)
     _sync_runtime_flags_from_wm(getattr(bpy.context, "window_manager", None))
 
@@ -89,6 +106,6 @@ def unregister_ui():
         bpy.utils.unregister_class(VIEW3D_PT_live_link)
     except RuntimeError:
         pass
-    for prop_name, _label, _desc in _MODE_PROPS:
+    for prop_name in [p[0] for p in _MODE_PROPS] + [ALLOW_EXEC_PYTHON_PROP]:
         if hasattr(bpy.types.WindowManager, prop_name):
             delattr(bpy.types.WindowManager, prop_name)

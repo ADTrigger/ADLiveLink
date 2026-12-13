@@ -30,8 +30,44 @@ from .extractor import (
 from .session_registry import remove_session, write_session
 from .transport import ControlChannel, IncomingSharedMemoryCache, SharedMemoryRingBuffer
 from .uuid_registry import UUID_PROPERTY, build_uuid_owners, ensure_all_uuids, ensure_unique_uuid
-from .view_state import collect_view_state_if_changed
-from .writer import apply_material_write, apply_mesh_vertices_write
+from .view_state import apply_view_state_write, collect_view_state_if_changed
+from .writer import (
+    apply_binary_blob_write,
+    apply_exec_python,
+    apply_rna_property,
+    apply_text_block_write,
+    apply_camera_write,
+    apply_custom_properties_write,
+    apply_delete_datablock,
+    apply_frame_write,
+    apply_light_write,
+    apply_material_write,
+    apply_mesh_data_write,
+    apply_mesh_vertices_write,
+    apply_object_transform_write,
+    apply_world_write,
+)
+
+_WRITE_COMMAND_EVENTS = frozenset(
+    {
+        "WRITE_MATERIAL_DATA",
+        "WRITE_MESH_VERTICES",
+        "WRITE_MESH_DATA",
+        "WRITE_OBJECT_TRANSFORM",
+        "WRITE_LIGHT_DATA",
+        "WRITE_WORLD_DATA",
+        "WRITE_CAMERA_DATA",
+        "WRITE_VIEW_STATE",
+        "WRITE_FRAME",
+        "WRITE_CUSTOM_PROPERTIES",
+        "DELETE_DATABLOCK",
+        "WRITE_TEXT_BLOCK",
+        "WRITE_BINARY_BLOB",
+        "WRITE_RNA_PROPERTY",
+        "READ_RNA_PROPERTY",
+        "EXEC_PYTHON",
+    }
+)
 
 
 def _build_win32_ime_probe():
@@ -129,6 +165,8 @@ class LiveLinkRuntime:
         self.sync_sculpt_mode = False
         self.sync_pose_mode = False
         self.sync_other_modes = False
+        # Remote script execution is opt-in only (default OFF, toggled from the ADLiveLink panel).
+        self.allow_exec_python = False
         self._pending_source_updates = {}
         self._last_consistency_check = 0.0
         self._stats = {"depsgraph": 0, "marked_coalesced": 0, "batches": 0,
@@ -225,6 +263,7 @@ class LiveLinkRuntime:
             self.sync_sculpt_mode = bool(getattr(wm, "live_link_sync_sculpt_mode", self.sync_sculpt_mode))
             self.sync_pose_mode = bool(getattr(wm, "live_link_sync_pose_mode", self.sync_pose_mode))
             self.sync_other_modes = bool(getattr(wm, "live_link_sync_other_modes", self.sync_other_modes))
+            self.allow_exec_python = bool(getattr(wm, "live_link_allow_exec_python", self.allow_exec_python))
         self._object_mode_active = self._is_sync_mode_allowed()
         if self._object_mode_active:
             self.publish_scene_snapshot()
@@ -687,19 +726,41 @@ class LiveLinkRuntime:
         self._known_materials = current
         return published
 
-    def _sync_world(self, scene, full_snapshot=False) -> bool:
-        world = getattr(scene, "world", None)
-        if world is None:
-            return False
-        ensure_unique_uuid(world, self._uuid_owners)
-        payload = collect_world_update(world)
-        sig = (
+    @staticmethod
+    def _light_signature(payload: dict) -> tuple:
+        return (
+            payload["name"],
+            payload["data_uuid"],
+            payload["light_type"],
+            tuple(payload["color"]),
+            payload["energy"],
+            tuple(payload["matrix_world"]),
+            payload.get("shadow_soft_size"),
+            payload.get("angle"),
+            payload.get("spot_size"),
+            payload.get("spot_blend"),
+            payload.get("shape"),
+            payload.get("size"),
+            payload.get("size_y"),
+        )
+
+    @staticmethod
+    def _world_signature(payload: dict) -> tuple:
+        return (
             payload["world_uuid"],
             payload["name"],
             tuple(payload["color"]),
             payload["strength"],
             payload["environment_texture"],
         )
+
+    def _sync_world(self, scene, full_snapshot=False) -> bool:
+        world = getattr(scene, "world", None)
+        if world is None:
+            return False
+        ensure_unique_uuid(world, self._uuid_owners)
+        payload = collect_world_update(world)
+        sig = self._world_signature(payload)
         if full_snapshot or self._last_world_signature != sig:
             self.control.publish(payload)
             self._last_world_signature = sig
@@ -716,21 +777,7 @@ class LiveLinkRuntime:
             ensure_unique_uuid(obj.data, self._uuid_owners)
             payload = collect_light_update(obj, depsgraph)
             light_uuid = payload["object_uuid"]
-            sig = (
-                payload["name"],
-                payload["data_uuid"],
-                payload["light_type"],
-                tuple(payload["color"]),
-                payload["energy"],
-                tuple(payload["matrix_world"]),
-                payload.get("shadow_soft_size"),
-                payload.get("angle"),
-                payload.get("spot_size"),
-                payload.get("spot_blend"),
-                payload.get("shape"),
-                payload.get("size"),
-                payload.get("size_y"),
-            )
+            sig = self._light_signature(payload)
             current[light_uuid] = sig
             if full_snapshot or self._known_lights.get(light_uuid) != sig:
                 self.control.publish(payload)
@@ -969,7 +1016,9 @@ class LiveLinkRuntime:
         self._last_view_signature = signature
         return True
 
-    def _send_write_ack(self, client, command: dict, ok: bool, error: str, target_uuid: str) -> None:
+    def _send_write_ack(
+        self, client, command: dict, ok: bool, error: str, target_uuid: str, result=None, stdout: str = ""
+    ) -> None:
         request_id = command.get("request_id")
         if request_id is None and not command.get("ack", False):
             return
@@ -983,9 +1032,13 @@ class LiveLinkRuntime:
             ack["request_id"] = str(request_id)
         if error:
             ack["error"] = error
+        if result is not None:
+            ack["result"] = result
+        if stdout:
+            ack["stdout"] = stdout
         self.control.send_to_client(client, ack)
 
-    def _process_write_commands(self) -> bool:
+    def _process_write_commands(self, scene) -> bool:
         if not self._deferred_commands:
             return False
         batch = self._deferred_commands
@@ -993,11 +1046,12 @@ class LiveLinkRuntime:
         did_write = False
         for client, command in batch:
             event = command.get("event")
+            echo = bool(command.get("echo", False))
             if event == "WRITE_MATERIAL_DATA":
                 ok, error, material, mat_uuid = apply_material_write(command, self._uuid_owners)
                 if ok and material is not None:
                     did_write = True
-                    if not command.get("echo", False):
+                    if not echo:
                         payload = collect_material_update(material)
                         self._known_materials[mat_uuid] = self._material_signature(payload)
                 self._send_write_ack(client, command, ok, error, mat_uuid)
@@ -1007,9 +1061,145 @@ class LiveLinkRuntime:
                 )
                 if ok and mesh is not None:
                     did_write = True
-                    if not command.get("echo", False):
+                    if not echo:
                         self._suppressed_mesh_echoes[mesh.as_pointer()] = perf_counter() + 0.25
                 self._send_write_ack(client, command, ok, error, mesh_uuid)
+            elif event == "WRITE_MESH_DATA":
+                ok, error, mesh, mesh_uuid = apply_mesh_data_write(
+                    command, self._incoming_shm, self._uuid_owners, scene, client_key=client
+                )
+                if ok and mesh is not None:
+                    did_write = True
+                    self._mesh_topologies[mesh_uuid] = (
+                        len(mesh.vertices),
+                        len(mesh.loops),
+                        len(mesh.polygons),
+                    )
+                    if not echo:
+                        self._suppressed_mesh_echoes[mesh.as_pointer()] = perf_counter() + 0.25
+                    if command.get("create_object", False):
+                        self._structure_dirty = True
+                self._send_write_ack(client, command, ok, error, mesh_uuid)
+            elif event == "WRITE_OBJECT_TRANSFORM":
+                ok, error, obj, obj_uuid = apply_object_transform_write(command)
+                if ok and obj is not None:
+                    did_write = True
+                    if not echo:
+                        mat_sig = self._matrix_signature(obj)
+                        if obj_uuid in self._object_matrices:
+                            self._object_matrices[obj_uuid] = mat_sig
+                        if obj_uuid in self._scene_object_matrices:
+                            self._scene_object_matrices[obj_uuid] = mat_sig
+                        if "material_uuids" in command and obj_uuid in self._instance_materials:
+                            self._instance_materials[obj_uuid] = tuple(object_material_uuids(obj))
+                self._send_write_ack(client, command, ok, error, obj_uuid)
+            elif event == "WRITE_LIGHT_DATA":
+                ok, error, obj, obj_uuid = apply_light_write(command, self._uuid_owners, scene)
+                if ok and obj is not None:
+                    did_write = True
+                    if not echo:
+                        payload = collect_light_update(obj)
+                        self._known_lights[obj_uuid] = self._light_signature(payload)
+                self._send_write_ack(client, command, ok, error, obj_uuid)
+            elif event == "WRITE_WORLD_DATA":
+                ok, error, world, world_uuid = apply_world_write(command, scene)
+                if ok and world is not None:
+                    did_write = True
+                    if not echo:
+                        payload = collect_world_update(world)
+                        self._last_world_signature = self._world_signature(payload)
+                self._send_write_ack(client, command, ok, error, world_uuid)
+            elif event == "WRITE_CAMERA_DATA":
+                ok, error, obj, obj_uuid = apply_camera_write(command, self._uuid_owners, scene)
+                if ok and obj is not None:
+                    did_write = True
+                    if not echo:
+                        payload = collect_scene_object_update(obj)
+                        cam_info = payload.get("camera")
+                        self._known_scene_objects[obj_uuid] = (
+                            payload["object_type"],
+                            payload["name"],
+                            payload["data_uuid"],
+                            tuple(sorted(cam_info.items())) if cam_info is not None else None,
+                        )
+                        self._scene_object_matrices[obj_uuid] = tuple(payload["matrix_world"])
+                self._send_write_ack(client, command, ok, error, obj_uuid)
+            elif event == "WRITE_VIEW_STATE":
+                ok, error, obj, obj_uuid = apply_view_state_write(command, scene)
+                if ok:
+                    did_write = True
+                    # The viewport/camera just moved because of us; drop the cached view
+                    # signature so the next publish_view_update recomputes consistently.
+                    self._last_view_signature = None
+                    if obj is not None:
+                        payload = collect_scene_object_update(obj)
+                        cam_info = payload.get("camera")
+                        self._known_scene_objects[obj_uuid] = (
+                            payload["object_type"],
+                            payload["name"],
+                            payload["data_uuid"],
+                            tuple(sorted(cam_info.items())) if cam_info is not None else None,
+                        )
+                        self._scene_object_matrices[obj_uuid] = tuple(payload["matrix_world"])
+                self._send_write_ack(client, command, ok, error, obj_uuid)
+            elif event == "WRITE_FRAME":
+                ok, error, frame = apply_frame_write(command, scene)
+                if ok:
+                    did_write = True
+                self._send_write_ack(client, command, ok, error, str(frame))
+            elif event == "WRITE_CUSTOM_PROPERTIES":
+                ok, error, target, target_uuid = apply_custom_properties_write(command, scene)
+                if ok and target is not None:
+                    did_write = True
+                    if not echo and isinstance(target, bpy.types.Material):
+                        payload = collect_material_update(target)
+                        self._known_materials[payload["material_uuid"]] = self._material_signature(payload)
+                self._send_write_ack(client, command, ok, error, target_uuid)
+            elif event == "DELETE_DATABLOCK":
+                ok, error, target_uuid = apply_delete_datablock(command)
+                if ok:
+                    did_write = True
+                    self._structure_dirty = True
+                self._send_write_ack(client, command, ok, error, target_uuid)
+            elif event == "WRITE_TEXT_BLOCK":
+                ok, error, _blk, text_uuid, result = apply_text_block_write(
+                    command, self._incoming_shm, self._uuid_owners, client_key=client
+                )
+                did_write = did_write or ok
+                self._send_write_ack(client, command, ok, error, text_uuid, result=result)
+            elif event == "WRITE_BINARY_BLOB":
+                ok, error, _tgt, target_uuid, result = apply_binary_blob_write(
+                    command, self._incoming_shm, scene, client_key=client
+                )
+                did_write = did_write or ok
+                self._send_write_ack(client, command, ok, error, target_uuid, result=result)
+            elif event in {"WRITE_RNA_PROPERTY", "READ_RNA_PROPERTY"}:
+                ok, error, _tgt, target_uuid, result = apply_rna_property(
+                    command, scene, read=(event == "READ_RNA_PROPERTY")
+                )
+                if event == "WRITE_RNA_PROPERTY":
+                    did_write = did_write or ok
+                self._send_write_ack(client, command, ok, error, target_uuid, result=result)
+            elif event == "EXEC_PYTHON":
+                stdout = ""
+                result = None
+                if not self.allow_exec_python:
+                    ok = False
+                    error = (
+                        "EXEC_PYTHON is disabled. Enable 'Allow remote script execution' "
+                        "in the Blender ADLiveLink panel first."
+                    )
+                else:
+                    ok, error, result, stdout = apply_exec_python(
+                        command, self._incoming_shm, scene, client_key=client
+                    )
+                    did_write = True
+                    self._structure_dirty = True
+                    self._dirty_materials = True
+                    self._dirty_lights = True
+                    self._dirty_world = True
+                    self._dirty_scene_objects = True
+                self._send_write_ack(client, command, ok, error, "", result=result, stdout=stdout)
         return did_write
 
     def timer_tick(self):
@@ -1023,7 +1213,7 @@ class LiveLinkRuntime:
             event = command.get("event")
             if event == "REQUEST_SNAPSHOT":
                 self._snapshot_pending = True
-            elif event in {"WRITE_MATERIAL_DATA", "WRITE_MESH_VERTICES"}:
+            elif event in _WRITE_COMMAND_EVENTS:
                 self._deferred_commands.append((client, command))
             client, command = self.control.next_command_with_client()
         if self._history_transition:
@@ -1034,7 +1224,7 @@ class LiveLinkRuntime:
         scene = getattr(bpy.context, "scene", None)
         if scene is None:
             return 0.02
-        did_write = self._process_write_commands()
+        did_write = self._process_write_commands(scene)
         if did_write:
             self._last_activity_time = perf_counter()
         if not self._is_sync_mode_allowed():
@@ -1178,6 +1368,7 @@ def on_load_post(_dummy):
         runtime.sync_sculpt_mode = bool(getattr(wm, "live_link_sync_sculpt_mode", runtime.sync_sculpt_mode))
         runtime.sync_pose_mode = bool(getattr(wm, "live_link_sync_pose_mode", runtime.sync_pose_mode))
         runtime.sync_other_modes = bool(getattr(wm, "live_link_sync_other_modes", runtime.sync_other_modes))
+        runtime.allow_exec_python = bool(getattr(wm, "live_link_allow_exec_python", runtime.allow_exec_python))
     if runtime.control is not None:
         runtime._update_session_file()
         if runtime._is_sync_mode_allowed():

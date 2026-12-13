@@ -53,6 +53,8 @@ class LiveLinkClient:
         self._on_write_ack = on_write_ack
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._ack_cond = threading.Condition()
+        self._acks: dict[str, WriteAck] = {}
         self._active_sock: socket.socket | None = None
         self._write_shm: shared_memory.SharedMemory | None = None
         self._write_shm_size = 0
@@ -198,6 +200,130 @@ class LiveLinkClient:
             cmd["request_id"] = str(request_id)
         return self._send_command(cmd)
 
+    def wait_for_ack(self, request_id: str, timeout: float = 5.0) -> WriteAck | None:
+        """Block until the WRITE_ACK for request_id arrives (None on timeout)."""
+
+        request_id = str(request_id)
+        with self._ack_cond:
+            if not self._ack_cond.wait_for(lambda: request_id in self._acks, timeout=timeout):
+                return None
+            return self._acks.pop(request_id)
+
+    def write_text_block(
+        self,
+        name: str,
+        text: str,
+        *,
+        append: bool = False,
+        text_uuid: str | None = None,
+        fake_user: bool = True,
+        custom_properties: dict[str, Any] | None = None,
+        request_id: str | None = None,
+    ) -> bool:
+        """Create/update a bpy.data.texts block (persisted in the .blend)."""
+
+        cmd: dict[str, Any] = {"event": "WRITE_TEXT_BLOCK", "name": name, "text": text,
+                               "append": bool(append), "fake_user": bool(fake_user)}
+        if text_uuid is not None:
+            cmd["text_uuid"] = text_uuid
+        if custom_properties is not None:
+            cmd["custom_properties"] = custom_properties
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_binary_blob(
+        self,
+        target_type: str,
+        uuid: str,
+        key: str,
+        data: bytes,
+        *,
+        target_name: str | None = None,
+        request_id: str | None = None,
+    ) -> bool:
+        """Store raw bytes as an ID property on any datablock (shared-memory transfer)."""
+
+        raw = bytes(data)
+        cmd: dict[str, Any] = {"event": "WRITE_BINARY_BLOB", "target_type": target_type,
+                               "uuid": uuid, "key": key, "size": len(raw)}
+        if target_name is not None:
+            cmd["target_name"] = target_name
+        if raw:
+            cmd["shared_memory"] = self._stage_write_bytes(raw)
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def delete_binary_blob(self, target_type: str, uuid: str, key: str, *, request_id: str | None = None) -> bool:
+        cmd: dict[str, Any] = {"event": "WRITE_BINARY_BLOB", "target_type": target_type,
+                               "uuid": uuid, "key": key, "delete": True}
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_rna_property(
+        self,
+        target_type: str,
+        uuid: str,
+        data_path: str,
+        value: Any,
+        *,
+        target_name: str | None = None,
+        request_id: str | None = None,
+    ) -> bool:
+        """Set any RNA/ID property, e.g. "modifiers['Sub'].levels" or 'location[2]'.
+
+        value may be {"$ref": {"target_type": ..., "uuid": ...}} to assign a datablock pointer.
+        """
+
+        cmd: dict[str, Any] = {"event": "WRITE_RNA_PROPERTY", "target_type": target_type,
+                               "uuid": uuid, "data_path": data_path, "value": value}
+        if target_name is not None:
+            cmd["target_name"] = target_name
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def read_rna_property(
+        self,
+        target_type: str,
+        uuid: str,
+        data_path: str,
+        *,
+        target_name: str | None = None,
+        request_id: str | None = None,
+    ) -> bool:
+        """Read any RNA/ID property; the value comes back in WriteAck.result."""
+
+        cmd: dict[str, Any] = {"event": "READ_RNA_PROPERTY", "target_type": target_type,
+                               "uuid": uuid, "data_path": data_path}
+        if target_name is not None:
+            cmd["target_name"] = target_name
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def exec_python(
+        self,
+        code: str,
+        *,
+        args: Any = None,
+        payload: bytes | None = None,
+        request_id: str | None = None,
+    ) -> bool:
+        """Run a script on Blender's main thread (needs 'Allow remote script execution' enabled in Blender).
+
+        The script sees bpy, args, scene, payload (bytes|None) and may assign `result` (JSON-able).
+        """
+
+        cmd: dict[str, Any] = {"event": "EXEC_PYTHON", "code": code, "args": args}
+        if payload:
+            cmd["shared_memory"] = self._stage_write_bytes(bytes(payload))
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
     def write_mesh_vertices(
         self,
         mesh_uuid: str,
@@ -239,6 +365,351 @@ class LiveLinkClient:
                     "size": size,
                     "total_size": self._write_shm_size,
                 }
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def _stage_write_bytes(self, raw: bytes) -> dict[str, Any]:
+        size = len(raw)
+        with self._send_lock:
+            shm = self._ensure_write_shm(size)
+            aligned = (size + 15) & ~15
+            if self._write_shm_offset + aligned > self._write_shm_size:
+                self._write_shm_offset = 0
+            offset = self._write_shm_offset
+            self._write_shm_offset = offset + aligned
+            shm.buf[offset:offset + size] = raw
+            return {
+                "name": shm.name,
+                "offset": offset,
+                "size": size,
+                "total_size": self._write_shm_size,
+            }
+
+    @staticmethod
+    def _flatten_mat4(matrix_world) -> list[float]:
+        arr = np.asarray(matrix_world, dtype=np.float32).reshape(16)
+        return [float(v) for v in arr]
+
+    def write_mesh_data(
+        self,
+        mesh_uuid: str,
+        positions: np.ndarray,
+        indices: np.ndarray,
+        *,
+        name: str | None = None,
+        material_indices: np.ndarray | None = None,
+        uvs: np.ndarray | None = None,
+        custom_properties: dict[str, Any] | None = None,
+        create_if_missing: bool = False,
+        create_object: bool = False,
+        object_uuid: str | None = None,
+        object_name: str | None = None,
+        matrix_world=None,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        pos_arr = np.ascontiguousarray(positions, dtype=np.float32).reshape(-1, 3)
+        idx_arr = np.ascontiguousarray(indices, dtype=np.uint32).reshape(-1)
+        if idx_arr.size % 3 != 0:
+            raise ValueError("indices length must be a multiple of 3")
+        vc = int(pos_arr.shape[0])
+        ic = int(idx_arr.size)
+        chunks = [pos_arr.tobytes(), idx_arr.tobytes()]
+        co_bytes = len(chunks[0])
+        idx_bytes = len(chunks[1])
+        mat_idx_bytes = 0
+        uv_bytes = 0
+        if material_indices is not None:
+            mi_arr = np.ascontiguousarray(material_indices, dtype=np.int32).reshape(-1)
+            raw_mi = mi_arr.tobytes()
+            mat_idx_bytes = len(raw_mi)
+            chunks.append(raw_mi)
+        if uvs is not None:
+            uv_arr = np.ascontiguousarray(uvs, dtype=np.float32).reshape(-1, 2)
+            raw_uv = uv_arr.tobytes()
+            uv_bytes = len(raw_uv)
+            chunks.append(raw_uv)
+        payload = b"".join(chunks)
+
+        cmd: dict[str, Any] = {
+            "event": "WRITE_MESH_DATA",
+            "mesh_uuid": mesh_uuid,
+            "vertex_count": vc,
+            "index_count": ic,
+            "coordinates_bytes": co_bytes,
+            "indices_bytes": idx_bytes,
+            "material_indices_bytes": mat_idx_bytes,
+            "uvs_bytes": uv_bytes,
+        }
+        if name is not None:
+            cmd["name"] = name
+        if payload:
+            cmd["shared_memory"] = self._stage_write_bytes(payload)
+        if custom_properties is not None:
+            cmd["custom_properties"] = custom_properties
+        if create_if_missing:
+            cmd["create_if_missing"] = True
+        if create_object:
+            cmd["create_object"] = True
+        if object_uuid is not None:
+            cmd["object_uuid"] = object_uuid
+        if object_name is not None:
+            cmd["object_name"] = object_name
+        if matrix_world is not None:
+            cmd["matrix_world"] = self._flatten_mat4(matrix_world)
+        if echo:
+            cmd["echo"] = True
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_object_transform(
+        self,
+        object_uuid: str,
+        *,
+        matrix_world=None,
+        name: str | None = None,
+        material_uuids: list[str | None] | None = None,
+        custom_properties: dict[str, Any] | None = None,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        cmd: dict[str, Any] = {"event": "WRITE_OBJECT_TRANSFORM", "object_uuid": object_uuid}
+        if matrix_world is not None:
+            cmd["matrix_world"] = self._flatten_mat4(matrix_world)
+        if name is not None:
+            cmd["name"] = name
+        if material_uuids is not None:
+            cmd["material_uuids"] = list(material_uuids)
+        if custom_properties is not None:
+            cmd["custom_properties"] = custom_properties
+        if echo:
+            cmd["echo"] = True
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_light(
+        self,
+        object_uuid: str,
+        *,
+        data_uuid: str | None = None,
+        name: str | None = None,
+        light_type: str | None = None,
+        color: tuple[float, float, float] | list[float] | None = None,
+        energy: float | None = None,
+        matrix_world=None,
+        shadow_soft_size: float | None = None,
+        angle: float | None = None,
+        spot_size: float | None = None,
+        spot_blend: float | None = None,
+        shape: str | None = None,
+        size: float | None = None,
+        size_y: float | None = None,
+        custom_properties: dict[str, Any] | None = None,
+        create_if_missing: bool = False,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        cmd: dict[str, Any] = {"event": "WRITE_LIGHT_DATA", "object_uuid": object_uuid}
+        if data_uuid is not None:
+            cmd["data_uuid"] = data_uuid
+        if name is not None:
+            cmd["name"] = name
+        if light_type is not None:
+            cmd["light_type"] = light_type
+        if color is not None:
+            cmd["color"] = [float(c) for c in color[:3]]
+        if energy is not None:
+            cmd["energy"] = float(energy)
+        if matrix_world is not None:
+            cmd["matrix_world"] = self._flatten_mat4(matrix_world)
+        if shadow_soft_size is not None:
+            cmd["shadow_soft_size"] = float(shadow_soft_size)
+        if angle is not None:
+            cmd["angle"] = float(angle)
+        if spot_size is not None:
+            cmd["spot_size"] = float(spot_size)
+        if spot_blend is not None:
+            cmd["spot_blend"] = float(spot_blend)
+        if shape is not None:
+            cmd["shape"] = shape
+        if size is not None:
+            cmd["size"] = float(size)
+        if size_y is not None:
+            cmd["size_y"] = float(size_y)
+        if custom_properties is not None:
+            cmd["custom_properties"] = custom_properties
+        if create_if_missing:
+            cmd["create_if_missing"] = True
+        if echo:
+            cmd["echo"] = True
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_world(
+        self,
+        *,
+        world_uuid: str = "",
+        name: str | None = None,
+        color: tuple[float, float, float] | list[float] | None = None,
+        strength: float | None = None,
+        environment_texture: str | None = ...,  # type: ignore[assignment]
+        custom_properties: dict[str, Any] | None = None,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        cmd: dict[str, Any] = {"event": "WRITE_WORLD_DATA"}
+        if world_uuid:
+            cmd["world_uuid"] = world_uuid
+        if name is not None:
+            cmd["name"] = name
+        if color is not None:
+            cmd["color"] = [float(c) for c in color[:3]]
+        if strength is not None:
+            cmd["strength"] = float(strength)
+        if environment_texture is not ...:
+            cmd["environment_texture"] = environment_texture
+        if custom_properties is not None:
+            cmd["custom_properties"] = custom_properties
+        if echo:
+            cmd["echo"] = True
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_camera(
+        self,
+        object_uuid: str,
+        *,
+        data_uuid: str | None = None,
+        name: str | None = None,
+        matrix_world=None,
+        camera_type: str | None = None,
+        lens_mm: float | None = None,
+        sensor_width_mm: float | None = None,
+        ortho_scale: float | None = None,
+        clip_start: float | None = None,
+        clip_end: float | None = None,
+        set_active: bool = False,
+        custom_properties: dict[str, Any] | None = None,
+        create_if_missing: bool = False,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        cmd: dict[str, Any] = {"event": "WRITE_CAMERA_DATA", "object_uuid": object_uuid}
+        if data_uuid is not None:
+            cmd["data_uuid"] = data_uuid
+        if name is not None:
+            cmd["name"] = name
+        if matrix_world is not None:
+            cmd["matrix_world"] = self._flatten_mat4(matrix_world)
+        if camera_type is not None:
+            cmd["camera_type"] = camera_type
+        if lens_mm is not None:
+            cmd["lens_mm"] = float(lens_mm)
+        if sensor_width_mm is not None:
+            cmd["sensor_width_mm"] = float(sensor_width_mm)
+        if ortho_scale is not None:
+            cmd["ortho_scale"] = float(ortho_scale)
+        if clip_start is not None:
+            cmd["clip_start"] = float(clip_start)
+        if clip_end is not None:
+            cmd["clip_end"] = float(clip_end)
+        if set_active:
+            cmd["set_active"] = True
+        if custom_properties is not None:
+            cmd["custom_properties"] = custom_properties
+        if create_if_missing:
+            cmd["create_if_missing"] = True
+        if echo:
+            cmd["echo"] = True
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_view_state(
+        self,
+        *,
+        matrix_world,
+        projection: str | None = None,
+        lens_mm: float | None = None,
+        sensor_width_mm: float | None = None,
+        ortho_scale: float | None = None,
+        clip_start: float | None = None,
+        clip_end: float | None = None,
+        set_camera_view: bool = True,
+        update_camera_data: bool = True,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        """Drive Blender's 3D viewport camera from an external viewer (reverse of VIEW_UPDATE)."""
+
+        cmd: dict[str, Any] = {
+            "event": "WRITE_VIEW_STATE",
+            "matrix_world": self._flatten_mat4(matrix_world),
+            "set_camera_view": bool(set_camera_view),
+            "update_camera_data": bool(update_camera_data),
+        }
+        if projection is not None:
+            cmd["projection"] = projection
+        if lens_mm is not None:
+            cmd["lens_mm"] = float(lens_mm)
+        if sensor_width_mm is not None:
+            cmd["sensor_width_mm"] = float(sensor_width_mm)
+        if ortho_scale is not None:
+            cmd["ortho_scale"] = float(ortho_scale)
+        if clip_start is not None:
+            cmd["clip_start"] = float(clip_start)
+        if clip_end is not None:
+            cmd["clip_end"] = float(clip_end)
+        if echo:
+            cmd["echo"] = True
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_frame(self, frame: int, *, request_id: str | None = None) -> bool:
+        cmd: dict[str, Any] = {"event": "WRITE_FRAME", "frame": int(frame)}
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def write_custom_properties(
+        self,
+        target_type: str,
+        uuid: str,
+        custom_properties: dict[str, Any],
+        *,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        cmd: dict[str, Any] = {
+            "event": "WRITE_CUSTOM_PROPERTIES",
+            "target_type": target_type,
+            "uuid": uuid,
+            "custom_properties": custom_properties,
+        }
+        if echo:
+            cmd["echo"] = True
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def delete_datablock(
+        self,
+        target_type: str,
+        uuid: str,
+        *,
+        request_id: str | None = None,
+    ) -> bool:
+        cmd: dict[str, Any] = {
+            "event": "DELETE_DATABLOCK",
+            "target_type": target_type,
+            "uuid": uuid,
+        }
         if request_id is not None:
             cmd["request_id"] = str(request_id)
         return self._send_command(cmd)
@@ -392,16 +863,23 @@ class LiveLinkClient:
             self._notify(rev)
             return
         if event == "WRITE_ACK":
+            ack = WriteAck(
+                command=str(msg.get("command", "")),
+                ok=bool(msg.get("ok", False)),
+                uuid=str(msg.get("uuid", "")),
+                request_id=str(msg.get("request_id", "")),
+                error=str(msg.get("error", "")),
+                result=msg.get("result"),
+                stdout=str(msg.get("stdout", "")),
+            )
+            if ack.request_id:
+                with self._ack_cond:
+                    self._acks[ack.request_id] = ack
+                    while len(self._acks) > 1024:
+                        self._acks.pop(next(iter(self._acks)))
+                    self._ack_cond.notify_all()
             if self._on_write_ack is not None:
-                self._on_write_ack(
-                    WriteAck(
-                        command=str(msg.get("command", "")),
-                        ok=bool(msg.get("ok", False)),
-                        uuid=str(msg.get("uuid", "")),
-                        request_id=str(msg.get("request_id", "")),
-                        error=str(msg.get("error", "")),
-                    )
-                )
+                self._on_write_ack(ack)
             return
         if event == "MESH_UPDATE":
             self._apply_mesh_update(msg)
