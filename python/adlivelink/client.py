@@ -1,0 +1,478 @@
+"""Real-time ADLiveLink Python client (TCP control + mmap shared memory)."""
+
+from __future__ import annotations
+
+import json
+import mmap
+import socket
+import threading
+import time
+from typing import Callable
+
+import numpy as np
+
+from .sessions import discover_sessions
+from .types import (
+    InstanceData,
+    LightData,
+    MaterialData,
+    MeshData,
+    SceneObjectData,
+    SceneSnapshot,
+    SessionInfo,
+    ViewState,
+    WorldData,
+)
+
+SHARED_MEMORY_SIZE = 64 * 1024 * 1024
+
+
+def _to_mat4(values) -> np.ndarray:
+    return np.asarray(values, dtype=np.float32).reshape(4, 4)
+
+
+class LiveLinkClient:
+    """Thread-safe real-time client for ADLiveLink."""
+
+    def __init__(
+        self,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        on_update: Callable[[int], None] | None = None,
+    ) -> None:
+        self._pinned_host = host
+        self._pinned_port = port
+        self._on_update = on_update
+        self._lock = threading.Lock()
+        self._update_event = threading.Event()
+        self._running = False
+        self._connected = False
+        self._thread: threading.Thread | None = None
+        self._shm: mmap.mmap | None = None
+        self._shm_name = ""
+        self._active_session: SessionInfo | None = None
+        self._switch_delta = 0
+        self._switch_index: int | None = None
+        self._snapshot_requested = False
+        self._scene = SceneSnapshot()
+
+    def __enter__(self) -> "LiveLinkClient":
+        self.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.stop()
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._scene.revision
+
+    @property
+    def active_session(self) -> SessionInfo | None:
+        with self._lock:
+            return self._active_session
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._receive_loop, name="adlivelink-client", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if not self._running:
+            return
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        self._close_shm()
+        self._connected = False
+
+    def switch_next(self) -> None:
+        with self._lock:
+            self._switch_delta += 1
+
+    def switch_prev(self) -> None:
+        with self._lock:
+            self._switch_delta -= 1
+
+    def switch_to(self, index: int) -> None:
+        with self._lock:
+            self._switch_index = int(index)
+
+    def request_snapshot(self) -> None:
+        self._snapshot_requested = True
+
+    def wait_for_snapshot(self, timeout: float = 5.0) -> bool:
+        """Block until at least one scene update arrives after connection."""
+
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            with self._lock:
+                if self._connected and self._scene.revision > 0:
+                    return True
+            self._update_event.wait(timeout=0.05)
+            self._update_event.clear()
+        with self._lock:
+            return self._connected and self._scene.revision > 0
+
+    def snapshot(self) -> SceneSnapshot:
+        """Return a shallow thread-safe snapshot of the current scene."""
+
+        with self._lock:
+            s = self._scene
+            return SceneSnapshot(
+                meshes=dict(s.meshes),
+                instances=dict(s.instances),
+                materials=dict(s.materials),
+                lights=dict(s.lights),
+                scene_objects=dict(s.scene_objects),
+                world=s.world,
+                view=s.view,
+                frame=s.frame,
+                protocol_version=s.protocol_version,
+                revision=s.revision,
+            )
+
+    def _open_shm(self, name: str) -> None:
+        if not name or (self._shm is not None and self._shm_name == name):
+            return
+        self._close_shm()
+        self._shm = mmap.mmap(-1, SHARED_MEMORY_SIZE, tagname=name, access=mmap.ACCESS_READ)
+        self._shm_name = name
+
+    def _close_shm(self) -> None:
+        if self._shm is not None:
+            try:
+                self._shm.close()
+            except OSError:
+                pass
+            self._shm = None
+            self._shm_name = ""
+
+    def _notify(self, rev: int) -> None:
+        self._update_event.set()
+        if self._on_update is not None:
+            self._on_update(rev)
+
+    def _apply_mesh_update(self, msg: dict) -> None:
+        shm_info = msg.get("shared_memory")
+        mesh_info = msg.get("mesh")
+        mesh_uuid = msg.get("mesh_uuid")
+        if not mesh_uuid or not shm_info or not mesh_info or self._shm is None:
+            return
+        offset = int(shm_info["offset"])
+        size = int(shm_info["size"])
+        raw = memoryview(self._shm)[offset:offset + size]
+
+        vc = int(mesh_info.get("vertex_count", 0))
+        ic = int(mesh_info.get("index_count", 0))
+        tc = int(mesh_info.get("triangle_count", ic // 3))
+        lc = int(mesh_info.get("loop_count", 0))
+        has_uv = bool(mesh_info.get("has_uv", False))
+
+        co_b = int(mesh_info.get("coordinates_bytes", 0))
+        no_b = int(mesh_info.get("normals_bytes", 0))
+        id_b = int(mesh_info.get("indices_bytes", 0))
+        mi_b = int(mesh_info.get("material_indices_bytes", 0))
+        uv_b = int(mesh_info.get("uvs_bytes", 0))
+        tl_b = int(mesh_info.get("triangle_loops_bytes", 0))
+
+        pos = 0
+        positions = np.frombuffer(raw[pos:pos + co_b], dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
+        pos += co_b
+        normals = np.frombuffer(raw[pos:pos + no_b], dtype=np.float32).copy().reshape(vc, 3) if (vc and no_b) else np.empty((0, 3), dtype=np.float32)
+        pos += no_b
+        indices = np.frombuffer(raw[pos:pos + id_b], dtype=np.uint32).copy().reshape(tc, 3) if tc else np.empty((0, 3), dtype=np.uint32)
+        pos += id_b
+        mat_indices = np.frombuffer(raw[pos:pos + mi_b], dtype=np.int32).copy() if (tc and mi_b) else np.empty((0,), dtype=np.int32)
+        pos += mi_b
+        uvs = np.frombuffer(raw[pos:pos + uv_b], dtype=np.float32).copy().reshape(lc, 2) if (has_uv and lc and uv_b) else None
+        pos += uv_b
+        tri_loops = np.frombuffer(raw[pos:pos + tl_b], dtype=np.uint32).copy().reshape(tc, 3) if (has_uv and tc and tl_b) else None
+
+        with self._lock:
+            prev = self._scene.meshes.get(mesh_uuid)
+            vrev = (prev.vertex_revision + 1) if prev else 1
+            trev = (prev.topology_revision + 1) if prev else 1
+            self._scene.meshes[mesh_uuid] = MeshData(
+                mesh_uuid=mesh_uuid,
+                positions=positions,
+                normals=normals,
+                indices=indices,
+                material_indices=mat_indices,
+                uvs=uvs,
+                triangle_loops=tri_loops,
+                has_uv=has_uv,
+                vertex_revision=vrev,
+                topology_revision=trev,
+            )
+            self._scene.revision += 1
+            rev = self._scene.revision
+        self._notify(rev)
+
+    def _apply_mesh_vertices_update(self, msg: dict) -> None:
+        shm_info = msg.get("shared_memory")
+        mesh_uuid = msg.get("mesh_uuid")
+        if not mesh_uuid or not shm_info or self._shm is None:
+            return
+        vc = int(msg.get("vertex_count", 0))
+        co_b = int(msg.get("coordinates_bytes", 0))
+        offset = int(shm_info["offset"])
+        raw = memoryview(self._shm)[offset:offset + co_b]
+        positions = np.frombuffer(raw, dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
+
+        with self._lock:
+            mesh = self._scene.meshes.get(mesh_uuid)
+            if mesh is None:
+                return
+            mesh.positions = positions
+            mesh.vertex_revision += 1
+            self._scene.revision += 1
+            rev = self._scene.revision
+        self._notify(rev)
+
+    def _apply_message(self, msg: dict, sock: socket.socket) -> None:
+        event = msg.get("event")
+        if event == "READY":
+            shm_name = msg.get("shared_memory", "")
+            if shm_name:
+                self._open_shm(shm_name)
+            with self._lock:
+                self._scene.protocol_version = int(msg.get("protocol_version", 2))
+            sock.sendall(b'{"event":"REQUEST_SNAPSHOT"}\n')
+            return
+        if event == "SCENE_LOADED":
+            with self._lock:
+                self._scene = SceneSnapshot(
+                    protocol_version=self._scene.protocol_version,
+                    revision=self._scene.revision + 1,
+                )
+                rev = self._scene.revision
+            self._notify(rev)
+            return
+        if event == "MESH_UPDATE":
+            self._apply_mesh_update(msg)
+            return
+        if event == "MESH_VERTICES_UPDATE":
+            self._apply_mesh_vertices_update(msg)
+            return
+
+        rev = 0
+        with self._lock:
+            if event == "VIEW_UPDATE":
+                self._scene.view = ViewState(
+                    source=str(msg.get("source", "")),
+                    orthographic=(msg.get("projection") == "ORTHO"),
+                    matrix_world=_to_mat4(msg["matrix_world"]) if "matrix_world" in msg else np.eye(4, dtype=np.float32),
+                    fov_degrees=float(msg.get("fov_degrees", 45.0)),
+                    lens_mm=float(msg.get("lens_mm", 50.0)),
+                    sensor_width_mm=float(msg.get("sensor_width_mm", 36.0)),
+                    ortho_scale=float(msg.get("ortho_scale", 10.0)),
+                    clip_start=float(msg.get("clip_start", 0.01)),
+                    clip_end=float(msg.get("clip_end", 1000.0)),
+                )
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "INSTANCE_UPDATE":
+                oid = msg["object_uuid"]
+                self._scene.instances[oid] = InstanceData(
+                    object_uuid=oid,
+                    source_uuid=msg.get("source_uuid", oid),
+                    mesh_uuid=msg["mesh_uuid"],
+                    name=msg.get("name", ""),
+                    object_type=msg.get("object_type", "MESH"),
+                    is_instance=bool(msg.get("is_instance", False)),
+                    material_uuids=list(msg.get("material_uuids") or []),
+                    matrix_world=_to_mat4(msg["matrix_world"]),
+                )
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "OBJECT_TRANSFORM":
+                oid = msg["object_uuid"]
+                mat = _to_mat4(msg["matrix_world"])
+                if oid in self._scene.instances:
+                    self._scene.instances[oid].matrix_world = mat
+                    self._scene.revision += 1
+                    rev = self._scene.revision
+                elif oid in self._scene.scene_objects:
+                    self._scene.scene_objects[oid].matrix_world = mat
+                    self._scene.revision += 1
+                    rev = self._scene.revision
+            elif event == "OBJECT_DELETE":
+                oid = msg["object_uuid"]
+                self._scene.instances.pop(oid, None)
+                self._scene.scene_objects.pop(oid, None)
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "MESH_DELETE":
+                self._scene.meshes.pop(msg["mesh_uuid"], None)
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "MATERIAL_UPDATE":
+                mid = msg["material_uuid"]
+                bc = msg.get("base_color") or [0.8, 0.8, 0.8, 1.0]
+                self._scene.materials[mid] = MaterialData(
+                    material_uuid=mid,
+                    name=msg.get("name", ""),
+                    base_color=(float(bc[0]), float(bc[1]), float(bc[2]), float(bc[3] if len(bc) > 3 else 1.0)),
+                    metallic=float(msg.get("metallic", 0.0)),
+                    roughness=float(msg.get("roughness", 0.5)),
+                    use_nodes=bool(msg.get("use_nodes", False)),
+                )
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "MATERIAL_DELETE":
+                self._scene.materials.pop(msg["material_uuid"], None)
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "LIGHT_UPDATE":
+                oid = msg["object_uuid"]
+                col = msg.get("color") or [1.0, 1.0, 1.0]
+                known = {"event", "object_uuid", "data_uuid", "name", "light_type", "color", "energy", "matrix_world"}
+                extra = {k: v for k, v in msg.items() if k not in known}
+                self._scene.lights[oid] = LightData(
+                    object_uuid=oid,
+                    data_uuid=msg.get("data_uuid", ""),
+                    name=msg.get("name", ""),
+                    light_type=msg.get("light_type", "POINT"),
+                    color=(float(col[0]), float(col[1]), float(col[2])),
+                    energy=float(msg.get("energy", 0.0)),
+                    matrix_world=_to_mat4(msg["matrix_world"]),
+                    extra=extra,
+                )
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "LIGHT_DELETE":
+                self._scene.lights.pop(msg["object_uuid"], None)
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "WORLD_UPDATE":
+                col = msg.get("color") or [0.05, 0.05, 0.05]
+                self._scene.world = WorldData(
+                    world_uuid=msg.get("world_uuid", ""),
+                    name=msg.get("name", ""),
+                    color=(float(col[0]), float(col[1]), float(col[2])),
+                    strength=float(msg.get("strength", 1.0)),
+                    environment_texture=msg.get("environment_texture"),
+                )
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "SCENE_OBJECT_UPDATE":
+                oid = msg["object_uuid"]
+                self._scene.scene_objects[oid] = SceneObjectData(
+                    object_uuid=oid,
+                    object_type=msg.get("object_type", ""),
+                    name=msg.get("name", ""),
+                    data_uuid=msg.get("data_uuid"),
+                    matrix_world=_to_mat4(msg["matrix_world"]),
+                    camera=msg.get("camera"),
+                )
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "FRAME_CHANGE":
+                self._scene.frame = int(msg.get("frame", 0))
+                self._scene.revision += 1
+                rev = self._scene.revision
+        if rev:
+            self._notify(rev)
+
+    def _select_target(self, preferred_pid: int) -> tuple[SessionInfo, int]:
+        sessions = discover_sessions()
+        with self._lock:
+            delta = self._switch_delta
+            self._switch_delta = 0
+            explicit_idx = self._switch_index
+            self._switch_index = None
+
+        if self._pinned_port is not None:
+            host = self._pinned_host or "127.0.0.1"
+            for s in sessions:
+                if s.port == self._pinned_port:
+                    return s, s.pid
+            return SessionInfo(pid=0, host=host, port=self._pinned_port), 0
+
+        if not sessions:
+            return SessionInfo(pid=0, host=self._pinned_host or "127.0.0.1", port=8765), 0
+
+        cur_idx = 0
+        found = False
+        for i, s in enumerate(sessions):
+            if s.pid == preferred_pid:
+                cur_idx = i
+                found = True
+                break
+        if explicit_idx is not None and 0 <= explicit_idx < len(sessions):
+            idx = explicit_idx
+        elif delta != 0:
+            idx = ((cur_idx if found else 0) + delta) % len(sessions)
+        else:
+            idx = cur_idx if found else 0
+        target = sessions[idx]
+        return target, target.pid
+
+    def _receive_loop(self) -> None:
+        preferred_pid = 0
+        while self._running:
+            target, preferred_pid = self._select_target(preferred_pid)
+            with self._lock:
+                self._active_session = target
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(0.5)
+            try:
+                sock.connect((target.host, target.port))
+            except OSError:
+                sock.close()
+                preferred_pid = 0
+                time.sleep(0.3)
+                continue
+
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(0.2)
+            self._connected = True
+            buf = b""
+            switching = False
+            try:
+                while self._running:
+                    if self._pinned_port is None:
+                        with self._lock:
+                            if self._switch_delta != 0 or self._switch_index is not None:
+                                switching = True
+                                break
+                    if self._snapshot_requested:
+                        self._snapshot_requested = False
+                        sock.sendall(b'{"event":"REQUEST_SNAPSHOT"}\n')
+                    try:
+                        chunk = sock.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if line.strip():
+                            self._apply_message(json.loads(line.decode("utf-8")), sock)
+            except OSError:
+                pass
+            finally:
+                self._connected = False
+                self._close_shm()
+                sock.close()
+                with self._lock:
+                    self._scene = SceneSnapshot(
+                        protocol_version=self._scene.protocol_version,
+                        revision=self._scene.revision + 1,
+                    )
+                    rev = self._scene.revision
+                self._notify(rev)
+                if not switching:
+                    preferred_pid = 0
+                    time.sleep(0.2)

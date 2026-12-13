@@ -1,0 +1,932 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace adlivelink {
+
+using Mat4 = std::array<float, 16>; // Row-major 4x4 matrix matching Blender matrix_world
+using Vec3 = std::array<float, 3>;
+using Vec4 = std::array<float, 4>;
+
+inline constexpr Mat4 identity_mat4() noexcept {
+    return {1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f};
+}
+
+struct SessionInfo {
+    uint32_t pid = 0;
+    std::string host = "127.0.0.1";
+    uint16_t port = 8765;
+    std::string shared_memory;
+    std::string blend_file;
+    std::string blend_name;
+    std::string scene_name;
+    double started_at = 0.0;
+};
+
+struct MeshData {
+    std::string mesh_uuid;
+    std::vector<float> positions;        // V * 3 (x, y, z)
+    std::vector<float> normals;          // V * 3 (nx, ny, nz)
+    std::vector<uint32_t> indices;       // T * 3 (pre-triangulated vertex indices)
+    std::vector<int32_t> material_indices; // T (per-triangle material slot index)
+    std::vector<float> uvs;              // L * 2 (u, v) when has_uv == true
+    std::vector<uint32_t> triangle_loops; // T * 3 (loop index per triangle corner) when has_uv == true
+    bool has_uv = false;
+    uint64_t vertex_revision = 0;
+    uint64_t topology_revision = 0;
+};
+
+struct InstanceData {
+    std::string object_uuid;
+    std::string source_uuid;
+    std::string mesh_uuid;
+    std::string object_type;
+    std::string name;
+    bool is_instance = false;
+    std::vector<std::string> material_uuids; // Empty string represents an unassigned slot
+    Mat4 matrix_world = identity_mat4();
+};
+
+struct MaterialData {
+    std::string material_uuid;
+    std::string name;
+    Vec4 base_color{0.8f, 0.8f, 0.8f, 1.0f};
+    float metallic = 0.0f;
+    float roughness = 0.5f;
+    bool use_nodes = false;
+};
+
+struct LightData {
+    std::string object_uuid;
+    std::string data_uuid;
+    std::string name;
+    std::string light_type;
+    Vec3 color{1.0f, 1.0f, 1.0f};
+    float energy = 0.0f;
+    Mat4 matrix_world = identity_mat4();
+};
+
+struct WorldData {
+    std::string world_uuid;
+    std::string name;
+    Vec3 color{0.05f, 0.05f, 0.05f};
+    float strength = 1.0f;
+    std::string environment_texture;
+};
+
+struct SceneObjectData {
+    std::string object_uuid;
+    std::string object_type;
+    std::string name;
+    std::string data_uuid;
+    Mat4 matrix_world = identity_mat4();
+};
+
+struct ViewState {
+    std::string source;
+    bool orthographic = false;
+    Mat4 matrix_world = identity_mat4();
+    float fov_degrees = 45.0f;
+    float lens_mm = 50.0f;
+    float sensor_width_mm = 36.0f;
+    float ortho_scale = 10.0f;
+    float clip_start = 0.01f;
+    float clip_end = 1000.0f;
+};
+
+struct SceneState {
+    std::unordered_map<std::string, MeshData> meshes;
+    std::unordered_map<std::string, InstanceData> instances;
+    std::unordered_map<std::string, MaterialData> materials;
+    std::unordered_map<std::string, LightData> lights;
+    std::unordered_map<std::string, SceneObjectData> scene_objects;
+    WorldData world;
+    ViewState view;
+    int frame = 0;
+    int protocol_version = 0;
+    uint64_t revision = 0;
+
+    void clear_scene() {
+        meshes.clear();
+        instances.clear();
+        materials.clear();
+        lights.clear();
+        scene_objects.clear();
+        world = WorldData{};
+        ++revision;
+    }
+};
+
+namespace detail {
+
+inline void skip_ws(const char*& p, const char* end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+}
+
+inline bool read_json_string(const char*& p, const char* end, std::string_view& out) {
+    if (p >= end || *p != '"') return false;
+    ++p;
+    const char* start = p;
+    while (p < end) {
+        if (*p == '\\' && p + 1 < end) {
+            p += 2;
+            continue;
+        }
+        if (*p == '"') {
+            out = std::string_view(start, static_cast<size_t>(p - start));
+            ++p;
+            return true;
+        }
+        ++p;
+    }
+    return false;
+}
+
+inline void skip_json_value(const char*& p, const char* end) {
+    skip_ws(p, end);
+    if (p >= end) return;
+    if (*p == '"') {
+        std::string_view dummy;
+        read_json_string(p, end, dummy);
+    } else if (*p == '[' || *p == '{') {
+        const char open = *p++;
+        const char close = (open == '[') ? ']' : '}';
+        int depth = 1;
+        while (p < end && depth > 0) {
+            if (*p == '"') {
+                std::string_view dummy;
+                read_json_string(p, end, dummy);
+                continue;
+            }
+            if (*p == open) ++depth;
+            else if (*p == close) --depth;
+            ++p;
+        }
+    } else {
+        while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+    }
+}
+
+inline bool read_json_mat4(const char*& p, const char* end, Mat4& out) {
+    if (p >= end || *p != '[') return false;
+    ++p;
+    int idx = 0;
+    while (p < end && idx < 16) {
+        skip_ws(p, end);
+        char* next = nullptr;
+        out[static_cast<size_t>(idx++)] = static_cast<float>(std::strtod(p, &next));
+        if (next == p) break;
+        p = next;
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    while (p < end && *p != ']') ++p;
+    if (p < end && *p == ']') ++p;
+    return idx == 16;
+}
+
+inline bool read_json_vec4(const char*& p, const char* end, Vec4& out) {
+    if (p >= end || *p != '[') return false;
+    ++p;
+    out = {0.0f, 0.0f, 0.0f, 1.0f};
+    int idx = 0;
+    while (p < end && idx < 4) {
+        skip_ws(p, end);
+        if (p < end && *p == ']') break;
+        char* next = nullptr;
+        out[static_cast<size_t>(idx++)] = static_cast<float>(std::strtod(p, &next));
+        if (next == p) break;
+        p = next;
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    while (p < end && *p != ']') ++p;
+    if (p < end && *p == ']') ++p;
+    return idx >= 3;
+}
+
+inline bool read_json_string_array(const char*& p, const char* end, std::vector<std::string>& out) {
+    if (p >= end || *p != '[') return false;
+    ++p;
+    out.clear();
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end || *p == ']') {
+            if (p < end) ++p;
+            return true;
+        }
+        if (*p == '"') {
+            std::string_view val;
+            if (!read_json_string(p, end, val)) return false;
+            out.emplace_back(val);
+        } else {
+            // null or non-string -> empty slot
+            skip_json_value(p, end);
+            out.emplace_back();
+        }
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    return false;
+}
+
+struct SharedMemoryView {
+    HANDLE handle = nullptr;
+    const void* address = nullptr;
+    std::string name;
+
+    ~SharedMemoryView() { close(); }
+
+    void close() {
+        if (address) {
+            UnmapViewOfFile(address);
+            address = nullptr;
+        }
+        if (handle) {
+            CloseHandle(handle);
+            handle = nullptr;
+        }
+        name.clear();
+    }
+
+    bool open(const std::string& new_name) {
+        if (name == new_name && address) return true;
+        close();
+        handle = OpenFileMappingA(FILE_MAP_READ, FALSE, new_name.c_str());
+        if (!handle) return false;
+        address = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0);
+        if (!address) {
+            close();
+            return false;
+        }
+        name = new_name;
+        return true;
+    }
+};
+
+struct ParsedMessage {
+    std::string_view event;
+    std::string_view object_uuid;
+    std::string_view source_uuid;
+    std::string_view mesh_uuid;
+    std::string_view material_uuid;
+    std::string_view world_uuid;
+    std::string_view data_uuid;
+    std::string_view name;
+    std::string_view object_type;
+    std::string_view light_type;
+    std::string_view environment_texture;
+    std::string_view shared_memory;
+    std::string_view projection;
+    std::string_view source;
+    Mat4 matrix_world = identity_mat4();
+    bool has_matrix = false;
+    Vec4 color{1.0f, 1.0f, 1.0f, 1.0f};
+    bool has_color = false;
+    std::vector<std::string> material_uuids;
+    bool has_material_uuids = false;
+    bool is_instance = false;
+    bool use_nodes = false;
+    bool has_uv = false;
+    int protocol_version = 0;
+    int frame = 0;
+    double fov_degrees = 45.0;
+    double lens_mm = 50.0;
+    double sensor_width_mm = 36.0;
+    double ortho_scale = 10.0;
+    double clip_start = 0.01;
+    double clip_end = 1000.0;
+    double metallic = 0.0;
+    double roughness = 0.5;
+    double energy = 0.0;
+    double strength = 1.0;
+    size_t offset = 0;
+    size_t size = 0;
+    size_t vertex_count = 0;
+    size_t index_count = 0;
+    size_t triangle_count = 0;
+    size_t loop_count = 0;
+    size_t coordinates_bytes = 0;
+    size_t normals_bytes = 0;
+    size_t indices_bytes = 0;
+    size_t material_indices_bytes = 0;
+    size_t uvs_bytes = 0;
+    size_t triangle_loops_bytes = 0;
+    bool has_shm_region = false;
+};
+
+inline void parse_json_object(const char*& p, const char* end, ParsedMessage& msg) {
+    skip_ws(p, end);
+    if (p >= end || *p != '{') return;
+    ++p;
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end || *p == '}') {
+            if (p < end) ++p;
+            return;
+        }
+        std::string_view key;
+        if (!read_json_string(p, end, key)) return;
+        skip_ws(p, end);
+        if (p >= end || *p != ':') return;
+        ++p;
+        skip_ws(p, end);
+        if (p >= end) return;
+
+        if (*p == '{') {
+            parse_json_object(p, end, msg);
+        } else if (*p == '[') {
+            if (key == "matrix_world") {
+                msg.has_matrix = read_json_mat4(p, end, msg.matrix_world);
+            } else if (key == "base_color" || key == "color") {
+                msg.has_color = read_json_vec4(p, end, msg.color);
+            } else if (key == "material_uuids") {
+                msg.has_material_uuids = read_json_string_array(p, end, msg.material_uuids);
+            } else {
+                skip_json_value(p, end);
+            }
+        } else if (*p == '"') {
+            std::string_view val;
+            if (!read_json_string(p, end, val)) return;
+            if (key == "event") msg.event = val;
+            else if (key == "object_uuid") msg.object_uuid = val;
+            else if (key == "source_uuid") msg.source_uuid = val;
+            else if (key == "mesh_uuid") msg.mesh_uuid = val;
+            else if (key == "material_uuid") msg.material_uuid = val;
+            else if (key == "world_uuid") msg.world_uuid = val;
+            else if (key == "data_uuid") msg.data_uuid = val;
+            else if (key == "name") msg.name = val;
+            else if (key == "object_type") msg.object_type = val;
+            else if (key == "light_type") msg.light_type = val;
+            else if (key == "environment_texture") msg.environment_texture = val;
+            else if (key == "shared_memory") msg.shared_memory = val;
+            else if (key == "projection") msg.projection = val;
+            else if (key == "source") msg.source = val;
+        } else if (*p == 't' || *p == 'f') {
+            const bool val = (*p == 't');
+            skip_json_value(p, end);
+            if (key == "is_instance") msg.is_instance = val;
+            else if (key == "use_nodes") msg.use_nodes = val;
+            else if (key == "has_uv") msg.has_uv = val;
+        } else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) {
+            char* next = nullptr;
+            const double num = std::strtod(p, &next);
+            if (next == p) {
+                skip_json_value(p, end);
+            } else {
+                p = next;
+                if (key == "protocol_version") msg.protocol_version = static_cast<int>(num);
+                else if (key == "frame") msg.frame = static_cast<int>(num);
+                else if (key == "fov_degrees") msg.fov_degrees = num;
+                else if (key == "lens_mm") msg.lens_mm = num;
+                else if (key == "sensor_width_mm") msg.sensor_width_mm = num;
+                else if (key == "ortho_scale") msg.ortho_scale = num;
+                else if (key == "clip_start") msg.clip_start = num;
+                else if (key == "clip_end") msg.clip_end = num;
+                else if (key == "metallic") msg.metallic = num;
+                else if (key == "roughness") msg.roughness = num;
+                else if (key == "energy") msg.energy = num;
+                else if (key == "strength") msg.strength = num;
+                else if (key == "offset") { msg.offset = static_cast<size_t>(num); msg.has_shm_region = true; }
+                else if (key == "size") msg.size = static_cast<size_t>(num);
+                else if (key == "vertex_count") msg.vertex_count = static_cast<size_t>(num);
+                else if (key == "index_count") msg.index_count = static_cast<size_t>(num);
+                else if (key == "triangle_count") msg.triangle_count = static_cast<size_t>(num);
+                else if (key == "loop_count") msg.loop_count = static_cast<size_t>(num);
+                else if (key == "coordinates_bytes") msg.coordinates_bytes = static_cast<size_t>(num);
+                else if (key == "normals_bytes") msg.normals_bytes = static_cast<size_t>(num);
+                else if (key == "indices_bytes") msg.indices_bytes = static_cast<size_t>(num);
+                else if (key == "material_indices_bytes") msg.material_indices_bytes = static_cast<size_t>(num);
+                else if (key == "uvs_bytes") msg.uvs_bytes = static_cast<size_t>(num);
+                else if (key == "triangle_loops_bytes") msg.triangle_loops_bytes = static_cast<size_t>(num);
+            }
+        } else {
+            skip_json_value(p, end);
+        }
+
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+}
+
+inline bool is_pid_alive(uint32_t pid) {
+    if (pid == 0) return false;
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!handle) return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD exit_code = 0;
+    const BOOL ok = GetExitCodeProcess(handle, &exit_code);
+    CloseHandle(handle);
+    return ok && exit_code == STILL_ACTIVE;
+}
+
+inline bool parse_session_json(std::string_view text, SessionInfo& out) {
+    const char* p = text.data();
+    const char* end = text.data() + text.size();
+    skip_ws(p, end);
+    if (p >= end || *p != '{') return false;
+    ++p;
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        std::string_view key;
+        if (!read_json_string(p, end, key)) return false;
+        skip_ws(p, end);
+        if (p >= end || *p != ':') return false;
+        ++p;
+        skip_ws(p, end);
+        if (p >= end) return false;
+        if (*p == '"') {
+            std::string_view val;
+            if (!read_json_string(p, end, val)) return false;
+            if (key == "host") out.host = std::string(val);
+            else if (key == "shared_memory") out.shared_memory = std::string(val);
+            else if (key == "blend_file") out.blend_file = std::string(val);
+            else if (key == "blend_name") out.blend_name = std::string(val);
+            else if (key == "scene_name") out.scene_name = std::string(val);
+        } else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) {
+            char* next = nullptr;
+            const double num = std::strtod(p, &next);
+            if (next == p) skip_json_value(p, end);
+            else {
+                p = next;
+                if (key == "pid") out.pid = static_cast<uint32_t>(num);
+                else if (key == "port") out.port = static_cast<uint16_t>(num);
+                else if (key == "started_at") out.started_at = num;
+            }
+        } else {
+            skip_json_value(p, end);
+        }
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    return out.pid != 0 && out.port != 0;
+}
+
+} // namespace detail
+
+inline std::vector<SessionInfo> discover_sessions() {
+    std::vector<SessionInfo> sessions;
+    char temp_path[MAX_PATH]{};
+    const DWORD len = GetTempPathA(MAX_PATH, temp_path);
+    if (len == 0 || len >= MAX_PATH) return sessions;
+    const std::string dir = std::string(temp_path) + "adev-live-link\\sessions";
+    const std::string pattern = dir + "\\*.json";
+    WIN32_FIND_DATAA fd{};
+    HANDLE find = FindFirstFileA(pattern.c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return sessions;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::ifstream file(dir + "\\" + fd.cFileName, std::ios::binary);
+        if (!file) continue;
+        std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        SessionInfo info;
+        if (detail::parse_session_json(content, info) && detail::is_pid_alive(info.pid)) {
+            sessions.push_back(std::move(info));
+        }
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+    std::sort(sessions.begin(), sessions.end(), [](const SessionInfo& a, const SessionInfo& b) {
+        if (a.started_at != b.started_at) return a.started_at < b.started_at;
+        return a.pid < b.pid;
+    });
+    return sessions;
+}
+
+class Client {
+public:
+    using UpdateCallback = std::function<void(uint64_t)>;
+
+    Client() {
+        WSADATA wsa{};
+        wsa_ok_ = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    }
+
+    ~Client() {
+        stop();
+        if (wsa_ok_) WSACleanup();
+    }
+
+    Client(const Client&) = delete;
+    Client& operator=(const Client&) = delete;
+
+    void set_on_update(UpdateCallback cb) {
+        std::lock_guard lock(callback_mutex_);
+        on_update_ = std::move(cb);
+    }
+
+    void start(uint16_t pinned_port = 0) {
+        if (running_.exchange(true)) return;
+        pinned_port_ = pinned_port;
+        thread_ = std::thread([this]() { receive_loop(); });
+    }
+
+    void stop() {
+        if (!running_.exchange(false)) return;
+        if (thread_.joinable()) thread_.join();
+        connected_.store(false, std::memory_order_release);
+    }
+
+    void switch_next() { switch_delta_.fetch_add(1, std::memory_order_acq_rel); }
+    void switch_prev() { switch_delta_.fetch_sub(1, std::memory_order_acq_rel); }
+    void switch_to(size_t index) { switch_index_.store(static_cast<int>(index), std::memory_order_release); }
+    void request_snapshot() { snapshot_requested_.store(true, std::memory_order_release); }
+
+    bool connected() const { return connected_.load(std::memory_order_acquire); }
+    uint64_t revision() const { return revision_.load(std::memory_order_acquire); }
+
+    SessionInfo active_session() const {
+        std::lock_guard lock(mutex_);
+        return active_session_;
+    }
+
+    size_t total_sessions() const {
+        std::lock_guard lock(mutex_);
+        return total_sessions_;
+    }
+
+    template <typename Fn>
+    auto read_scene(Fn&& fn) const {
+        std::lock_guard lock(mutex_);
+        return fn(scene_);
+    }
+
+private:
+    void notify_update(uint64_t rev) {
+        revision_.store(rev, std::memory_order_release);
+        UpdateCallback cb;
+        {
+            std::lock_guard lock(callback_mutex_);
+            cb = on_update_;
+        }
+        if (cb) cb(rev);
+    }
+
+    void apply_mesh_update(const detail::ParsedMessage& msg) {
+        if (msg.mesh_uuid.empty() || !msg.has_shm_region || !shm_.address) return;
+        const size_t total = msg.coordinates_bytes + msg.normals_bytes + msg.indices_bytes +
+                             msg.material_indices_bytes + msg.uvs_bytes + msg.triangle_loops_bytes;
+        if (total > msg.size) return;
+
+        const auto* base = static_cast<const std::byte*>(shm_.address) + msg.offset;
+        size_t off = 0;
+
+        MeshData mesh;
+        mesh.mesh_uuid = std::string(msg.mesh_uuid);
+        mesh.has_uv = msg.has_uv;
+
+        if (msg.coordinates_bytes >= msg.vertex_count * 3 * sizeof(float)) {
+            mesh.positions.resize(msg.vertex_count * 3);
+            if (!mesh.positions.empty()) std::memcpy(mesh.positions.data(), base + off, msg.vertex_count * 3 * sizeof(float));
+        }
+        off += msg.coordinates_bytes;
+
+        if (msg.normals_bytes >= msg.vertex_count * 3 * sizeof(float)) {
+            mesh.normals.resize(msg.vertex_count * 3);
+            if (!mesh.normals.empty()) std::memcpy(mesh.normals.data(), base + off, msg.vertex_count * 3 * sizeof(float));
+        }
+        off += msg.normals_bytes;
+
+        if (msg.indices_bytes >= msg.index_count * sizeof(uint32_t)) {
+            mesh.indices.resize(msg.index_count);
+            if (!mesh.indices.empty()) std::memcpy(mesh.indices.data(), base + off, msg.index_count * sizeof(uint32_t));
+        }
+        off += msg.indices_bytes;
+
+        const size_t tri_count = msg.triangle_count ? msg.triangle_count : (msg.index_count / 3);
+        if (msg.material_indices_bytes >= tri_count * sizeof(int32_t)) {
+            mesh.material_indices.resize(tri_count);
+            if (!mesh.material_indices.empty()) std::memcpy(mesh.material_indices.data(), base + off, tri_count * sizeof(int32_t));
+        }
+        off += msg.material_indices_bytes;
+
+        if (msg.has_uv && msg.uvs_bytes >= msg.loop_count * 2 * sizeof(float)) {
+            mesh.uvs.resize(msg.loop_count * 2);
+            if (!mesh.uvs.empty()) std::memcpy(mesh.uvs.data(), base + off, msg.loop_count * 2 * sizeof(float));
+        }
+        off += msg.uvs_bytes;
+
+        if (msg.has_uv && msg.triangle_loops_bytes >= msg.index_count * sizeof(uint32_t)) {
+            mesh.triangle_loops.resize(msg.index_count);
+            if (!mesh.triangle_loops.empty()) std::memcpy(mesh.triangle_loops.data(), base + off, msg.index_count * sizeof(uint32_t));
+        }
+
+        uint64_t rev = 0;
+        {
+            std::lock_guard lock(mutex_);
+            auto& dst = scene_.meshes[mesh.mesh_uuid];
+            mesh.vertex_revision = dst.vertex_revision + 1;
+            mesh.topology_revision = dst.topology_revision + 1;
+            dst = std::move(mesh);
+            rev = ++scene_.revision;
+        }
+        notify_update(rev);
+    }
+
+    void apply_mesh_vertices_update(const detail::ParsedMessage& msg) {
+        if (msg.mesh_uuid.empty() || !msg.has_shm_region || !shm_.address) return;
+        if (msg.coordinates_bytes > msg.size || msg.vertex_count * 3 * sizeof(float) > msg.coordinates_bytes) return;
+        const auto* base = static_cast<const std::byte*>(shm_.address) + msg.offset;
+        uint64_t rev = 0;
+        {
+            std::lock_guard lock(mutex_);
+            auto it = scene_.meshes.find(std::string(msg.mesh_uuid));
+            if (it == scene_.meshes.end()) return;
+            it->second.positions.resize(msg.vertex_count * 3);
+            if (!it->second.positions.empty()) {
+                std::memcpy(it->second.positions.data(), base, msg.vertex_count * 3 * sizeof(float));
+            }
+            ++it->second.vertex_revision;
+            rev = ++scene_.revision;
+        }
+        notify_update(rev);
+    }
+
+    void apply_message(std::string_view line, SOCKET sock) {
+        detail::ParsedMessage msg{};
+        const char* p = line.data();
+        const char* end = line.data() + line.size();
+        detail::parse_json_object(p, end, msg);
+        if (msg.event.empty()) return;
+
+        if (msg.event == "READY") {
+            if (!msg.shared_memory.empty()) shm_.open(std::string(msg.shared_memory));
+            {
+                std::lock_guard lock(mutex_);
+                scene_.protocol_version = msg.protocol_version;
+            }
+            const char req[] = "{\"event\":\"REQUEST_SNAPSHOT\"}\n";
+            send(sock, req, static_cast<int>(sizeof(req) - 1), 0);
+            return;
+        }
+        if (msg.event == "SCENE_LOADED") {
+            uint64_t rev = 0;
+            {
+                std::lock_guard lock(mutex_);
+                scene_.clear_scene();
+                rev = scene_.revision;
+            }
+            notify_update(rev);
+            return;
+        }
+        if (msg.event == "MESH_UPDATE") {
+            apply_mesh_update(msg);
+            return;
+        }
+        if (msg.event == "MESH_VERTICES_UPDATE") {
+            apply_mesh_vertices_update(msg);
+            return;
+        }
+
+        uint64_t rev = 0;
+        {
+            std::lock_guard lock(mutex_);
+            if (msg.event == "VIEW_UPDATE") {
+                scene_.view.source = std::string(msg.source);
+                scene_.view.orthographic = (msg.projection == "ORTHO");
+                if (msg.has_matrix) scene_.view.matrix_world = msg.matrix_world;
+                scene_.view.fov_degrees = static_cast<float>(msg.fov_degrees);
+                scene_.view.lens_mm = static_cast<float>(msg.lens_mm);
+                scene_.view.sensor_width_mm = static_cast<float>(msg.sensor_width_mm);
+                scene_.view.ortho_scale = static_cast<float>(msg.ortho_scale);
+                scene_.view.clip_start = static_cast<float>(msg.clip_start);
+                scene_.view.clip_end = static_cast<float>(msg.clip_end);
+                rev = ++scene_.revision;
+            } else if (msg.event == "INSTANCE_UPDATE" && !msg.object_uuid.empty() && !msg.mesh_uuid.empty()) {
+                auto& inst = scene_.instances[std::string(msg.object_uuid)];
+                inst.object_uuid = std::string(msg.object_uuid);
+                inst.source_uuid = std::string(msg.source_uuid);
+                inst.mesh_uuid = std::string(msg.mesh_uuid);
+                inst.object_type = std::string(msg.object_type);
+                inst.name = std::string(msg.name);
+                inst.is_instance = msg.is_instance;
+                if (msg.has_material_uuids) inst.material_uuids = std::move(msg.material_uuids);
+                if (msg.has_matrix) inst.matrix_world = msg.matrix_world;
+                rev = ++scene_.revision;
+            } else if (msg.event == "OBJECT_TRANSFORM" && !msg.object_uuid.empty() && msg.has_matrix) {
+                const std::string id(msg.object_uuid);
+                if (auto it = scene_.instances.find(id); it != scene_.instances.end()) {
+                    it->second.matrix_world = msg.matrix_world;
+                    rev = ++scene_.revision;
+                } else if (auto oit = scene_.scene_objects.find(id); oit != scene_.scene_objects.end()) {
+                    oit->second.matrix_world = msg.matrix_world;
+                    rev = ++scene_.revision;
+                }
+            } else if (msg.event == "OBJECT_DELETE" && !msg.object_uuid.empty()) {
+                const std::string id(msg.object_uuid);
+                scene_.instances.erase(id);
+                scene_.scene_objects.erase(id);
+                rev = ++scene_.revision;
+            } else if (msg.event == "MESH_DELETE" && !msg.mesh_uuid.empty()) {
+                scene_.meshes.erase(std::string(msg.mesh_uuid));
+                rev = ++scene_.revision;
+            } else if (msg.event == "MATERIAL_UPDATE" && !msg.material_uuid.empty()) {
+                auto& mat = scene_.materials[std::string(msg.material_uuid)];
+                mat.material_uuid = std::string(msg.material_uuid);
+                mat.name = std::string(msg.name);
+                if (msg.has_color) mat.base_color = msg.color;
+                mat.metallic = static_cast<float>(msg.metallic);
+                mat.roughness = static_cast<float>(msg.roughness);
+                mat.use_nodes = msg.use_nodes;
+                rev = ++scene_.revision;
+            } else if (msg.event == "MATERIAL_DELETE" && !msg.material_uuid.empty()) {
+                scene_.materials.erase(std::string(msg.material_uuid));
+                rev = ++scene_.revision;
+            } else if (msg.event == "LIGHT_UPDATE" && !msg.object_uuid.empty()) {
+                auto& l = scene_.lights[std::string(msg.object_uuid)];
+                l.object_uuid = std::string(msg.object_uuid);
+                l.data_uuid = std::string(msg.data_uuid);
+                l.name = std::string(msg.name);
+                l.light_type = std::string(msg.light_type);
+                if (msg.has_color) l.color = {msg.color[0], msg.color[1], msg.color[2]};
+                l.energy = static_cast<float>(msg.energy);
+                if (msg.has_matrix) l.matrix_world = msg.matrix_world;
+                rev = ++scene_.revision;
+            } else if (msg.event == "LIGHT_DELETE" && !msg.object_uuid.empty()) {
+                scene_.lights.erase(std::string(msg.object_uuid));
+                rev = ++scene_.revision;
+            } else if (msg.event == "WORLD_UPDATE") {
+                scene_.world.world_uuid = std::string(msg.world_uuid);
+                scene_.world.name = std::string(msg.name);
+                if (msg.has_color) scene_.world.color = {msg.color[0], msg.color[1], msg.color[2]};
+                scene_.world.strength = static_cast<float>(msg.strength);
+                scene_.world.environment_texture = std::string(msg.environment_texture);
+                rev = ++scene_.revision;
+            } else if (msg.event == "SCENE_OBJECT_UPDATE" && !msg.object_uuid.empty()) {
+                auto& obj = scene_.scene_objects[std::string(msg.object_uuid)];
+                obj.object_uuid = std::string(msg.object_uuid);
+                obj.object_type = std::string(msg.object_type);
+                obj.name = std::string(msg.name);
+                obj.data_uuid = std::string(msg.data_uuid);
+                if (msg.has_matrix) obj.matrix_world = msg.matrix_world;
+                rev = ++scene_.revision;
+            } else if (msg.event == "FRAME_CHANGE") {
+                scene_.frame = msg.frame;
+                rev = ++scene_.revision;
+            }
+        }
+        if (rev != 0) notify_update(rev);
+    }
+
+    void receive_loop() {
+        uint32_t preferred_pid = 0;
+        while (running_.load(std::memory_order_acquire)) {
+            auto sessions = discover_sessions();
+            SessionInfo target{};
+            const int delta = switch_delta_.exchange(0, std::memory_order_acq_rel);
+            const int explicit_idx = switch_index_.exchange(-1, std::memory_order_acq_rel);
+
+            if (pinned_port_ != 0) {
+                target.host = "127.0.0.1";
+                target.port = pinned_port_;
+                for (const auto& s : sessions) {
+                    if (s.port == pinned_port_) {
+                        target = s;
+                        break;
+                    }
+                }
+            } else if (!sessions.empty()) {
+                size_t cur = 0;
+                bool found = false;
+                for (size_t i = 0; i < sessions.size(); ++i) {
+                    if (sessions[i].pid == preferred_pid) {
+                        cur = i;
+                        found = true;
+                        break;
+                    }
+                }
+                size_t idx = 0;
+                if (explicit_idx >= 0 && static_cast<size_t>(explicit_idx) < sessions.size()) {
+                    idx = static_cast<size_t>(explicit_idx);
+                } else if (delta != 0) {
+                    const ptrdiff_t n = static_cast<ptrdiff_t>(sessions.size());
+                    const ptrdiff_t base = found ? static_cast<ptrdiff_t>(cur) : 0;
+                    idx = static_cast<size_t>(((base + delta) % n + n) % n);
+                } else {
+                    idx = found ? cur : 0;
+                }
+                target = sessions[idx];
+                preferred_pid = target.pid;
+            } else {
+                target.host = "127.0.0.1";
+                target.port = 8765;
+                preferred_pid = 0;
+            }
+
+            {
+                std::lock_guard lock(mutex_);
+                active_session_ = target;
+                total_sessions_ = sessions.size();
+            }
+
+            SOCKET sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (sock == INVALID_SOCKET) return;
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(target.port);
+            inet_pton(AF_INET, target.host.empty() ? "127.0.0.1" : target.host.c_str(), &addr.sin_addr);
+
+            if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                closesocket(sock);
+                preferred_pid = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                continue;
+            }
+            BOOL nodelay = TRUE;
+            setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+            DWORD timeout_ms = 200;
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+            connected_.store(true, std::memory_order_release);
+
+            std::string pending;
+            std::array<char, 65536> buf{};
+            bool switching = false;
+            while (running_.load(std::memory_order_acquire)) {
+                if (pinned_port_ == 0 &&
+                    (switch_delta_.load(std::memory_order_acquire) != 0 ||
+                     switch_index_.load(std::memory_order_acquire) >= 0)) {
+                    switching = true;
+                    break;
+                }
+                if (snapshot_requested_.exchange(false, std::memory_order_acq_rel)) {
+                    const char req[] = "{\"event\":\"REQUEST_SNAPSHOT\"}\n";
+                    send(sock, req, static_cast<int>(sizeof(req) - 1), 0);
+                }
+                const int n = recv(sock, buf.data(), static_cast<int>(buf.size()), 0);
+                if (n == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT) continue;
+                if (n <= 0) break;
+                pending.append(buf.data(), static_cast<size_t>(n));
+                size_t start = 0;
+                size_t nl = 0;
+                while ((nl = pending.find('\n', start)) != std::string::npos) {
+                    apply_message(std::string_view(pending.data() + start, nl - start), sock);
+                    start = nl + 1;
+                }
+                if (start > 0) pending.erase(0, start);
+            }
+
+            connected_.store(false, std::memory_order_release);
+            shm_.close();
+            closesocket(sock);
+            uint64_t rev = 0;
+            {
+                std::lock_guard lock(mutex_);
+                scene_.clear_scene();
+                rev = scene_.revision;
+            }
+            notify_update(rev);
+            if (!switching) {
+                preferred_pid = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+    }
+
+    bool wsa_ok_ = false;
+    uint16_t pinned_port_ = 0;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> connected_{false};
+    std::atomic<uint64_t> revision_{0};
+    std::atomic<int> switch_delta_{0};
+    std::atomic<int> switch_index_{-1};
+    std::atomic<bool> snapshot_requested_{false};
+    std::thread thread_;
+    mutable std::mutex mutex_;
+    SceneState scene_;
+    SessionInfo active_session_;
+    size_t total_sessions_ = 0;
+    detail::SharedMemoryView shm_;
+    std::mutex callback_mutex_;
+    UpdateCallback on_update_;
+};
+
+} // namespace adlivelink
