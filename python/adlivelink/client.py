@@ -7,6 +7,7 @@ import mmap
 from multiprocessing import shared_memory
 import os
 import socket
+import struct
 import threading
 import time
 from typing import Any, Callable
@@ -65,6 +66,7 @@ class LiveLinkClient:
         self._thread: threading.Thread | None = None
         self._shm: mmap.mmap | None = None
         self._shm_name = ""
+        self._last_torn_recovery = 0.0
         self._active_session: SessionInfo | None = None
         self._switch_delta = 0
         self._switch_index: int | None = None
@@ -766,15 +768,53 @@ class LiveLinkClient:
         if self._on_update is not None:
             self._on_update(rev)
 
+    def _read_shm_slice(self, shm_info: dict, size: int) -> bytes | None:
+        """Read payload bytes from either a dedicated blob SHM or the main ring buffer with tear detection."""
+
+        offset = int(shm_info["offset"])
+        blob_name = str(shm_info.get("name") or "")
+        if blob_name and blob_name != self._shm_name:
+            total_size = max(int(shm_info.get("total_size", 0)), offset + size)
+            try:
+                blob = mmap.mmap(-1, total_size, tagname=blob_name, access=mmap.ACCESS_READ)
+            except OSError:
+                return None
+            try:
+                return bytes(memoryview(blob)[offset:offset + size])
+            finally:
+                blob.close()
+
+        if self._shm is None or offset + size > SHARED_MEMORY_SIZE:
+            return None
+        data = bytes(memoryview(self._shm)[offset:offset + size])
+        msg_gen = shm_info.get("generation")
+        if msg_gen is not None and self._shm[:8] == b"ADLLRING":
+            state = struct.unpack_from("<Q", self._shm, 8)[0]
+            cur_gen = (state >> 32) & 0xFFFFFFFF
+            cur_end = state & 0xFFFFFFFF
+            msg_gen_u32 = int(msg_gen) & 0xFFFFFFFF
+            safe = (cur_gen == msg_gen_u32) or (
+                cur_gen == ((msg_gen_u32 + 1) & 0xFFFFFFFF) and cur_end <= offset
+            )
+            if not safe:
+                now = time.monotonic()
+                if now - self._last_torn_recovery >= 0.5:
+                    self._last_torn_recovery = now
+                    self.request_snapshot()
+                return None
+        return data
+
     def _apply_mesh_update(self, msg: dict) -> None:
         shm_info = msg.get("shared_memory")
         mesh_info = msg.get("mesh")
         mesh_uuid = msg.get("mesh_uuid")
-        if not mesh_uuid or not shm_info or not mesh_info or self._shm is None:
+        if not mesh_uuid or not shm_info or not mesh_info:
             return
-        offset = int(shm_info["offset"])
         size = int(shm_info["size"])
-        raw = memoryview(self._shm)[offset:offset + size]
+        raw_bytes = self._read_shm_slice(shm_info, size)
+        if raw_bytes is None:
+            return
+        raw = memoryview(raw_bytes)
 
         vc = int(mesh_info.get("vertex_count", 0))
         ic = int(mesh_info.get("index_count", 0))
@@ -825,13 +865,14 @@ class LiveLinkClient:
     def _apply_mesh_vertices_update(self, msg: dict) -> None:
         shm_info = msg.get("shared_memory")
         mesh_uuid = msg.get("mesh_uuid")
-        if not mesh_uuid or not shm_info or self._shm is None:
+        if not mesh_uuid or not shm_info:
             return
         vc = int(msg.get("vertex_count", 0))
         co_b = int(msg.get("coordinates_bytes", 0))
-        offset = int(shm_info["offset"])
-        raw = memoryview(self._shm)[offset:offset + co_b]
-        positions = np.frombuffer(raw, dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
+        raw_bytes = self._read_shm_slice(shm_info, co_b)
+        if raw_bytes is None:
+            return
+        positions = np.frombuffer(raw_bytes, dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
 
         with self._lock:
             mesh = self._scene.meshes.get(mesh_uuid)

@@ -133,6 +133,7 @@ class LiveLinkRuntime:
         self._instance_meshes = {}
         self._instance_materials = {}
         self._mesh_topologies = {}
+        self._mesh_mat_hashes = {}
         self._sculpt_payload_hashes = {}
         self._known_materials = {}
         self._known_lights = {}
@@ -145,6 +146,7 @@ class LiveLinkRuntime:
         self._dirty_scene_objects = False
         self._last_view_signature = None
         self._timer_registered = False
+        self._view_draw_handler = None
         self._uuid_owners = {}
         self._mesh_users = {}
         self._dependency_users = {}
@@ -271,6 +273,10 @@ class LiveLinkRuntime:
             self._snapshot_pending = True
         bpy.app.timers.register(_timer_tick, first_interval=0.05, persistent=True)
         self._timer_registered = True
+        if self._view_draw_handler is None and hasattr(bpy.types, "SpaceView3D"):
+            self._view_draw_handler = bpy.types.SpaceView3D.draw_handler_add(
+                _on_view3d_draw, (), "WINDOW", "POST_VIEW"
+            )
 
     def start_deferred(self):
         self.start()
@@ -279,6 +285,12 @@ class LiveLinkRuntime:
     def stop(self):
         if not self._registered:
             return
+        if self._view_draw_handler is not None and hasattr(bpy.types, "SpaceView3D"):
+            try:
+                bpy.types.SpaceView3D.draw_handler_remove(self._view_draw_handler, "WINDOW")
+            except (ValueError, RuntimeError):
+                pass
+            self._view_draw_handler = None
         if self._timer_registered and bpy.app.timers.is_registered(_timer_tick):
             bpy.app.timers.unregister(_timer_tick)
         self._timer_registered = False
@@ -302,6 +314,7 @@ class LiveLinkRuntime:
         self._instance_meshes.clear()
         self._instance_materials.clear()
         self._mesh_topologies.clear()
+        self._mesh_mat_hashes.clear()
         self._sculpt_payload_hashes.clear()
         self._known_materials.clear()
         self._known_lights.clear()
@@ -415,6 +428,19 @@ class LiveLinkRuntime:
             flags[0] = flags[0] or bool(geometry)
             flags[1] = flags[1] or bool(transform)
 
+    @staticmethod
+    def _mesh_material_index_hash(mesh) -> int:
+        poly_count = len(mesh.polygons)
+        if poly_count == 0:
+            return 0
+        try:
+            from array import array
+            mat_ids = array("i", [0]) * poly_count
+            mesh.polygons.foreach_get("material_index", mat_ids)
+            return zlib.crc32(mat_ids.tobytes())
+        except Exception:
+            return 0
+
     def flush_dirty_objects(self) -> bool:
         if not self._is_sync_mode_allowed():
             self._pending_source_updates.clear()
@@ -454,14 +480,9 @@ class LiveLinkRuntime:
             for _pointer, (obj, object_uuid, geometry, _transform) in pending_objects.items():
                 evaluated_obj = obj.evaluated_get(depsgraph)
                 matrix = self._matrix_signature(evaluated_obj)
-                if in_non_object_mode and not self._dirty_materials and object_uuid in self._instance_materials:
-                    material_uuids = None
-                    mat_tuple = self._instance_materials[object_uuid]
-                    materials_changed = False
-                else:
-                    material_uuids = object_material_uuids(obj)
-                    mat_tuple = tuple(material_uuids)
-                    materials_changed = self._instance_materials.get(object_uuid) != mat_tuple
+                material_uuids = object_material_uuids(obj)
+                mat_tuple = tuple(material_uuids)
+                materials_changed = self._instance_materials.get(object_uuid) != mat_tuple
                 if geometry and obj.type in MESH_CONVERTIBLE_TYPES and obj.data is not None:
                     mesh_uuid = mesh_asset_uuid(obj)
                     if mesh_uuid not in sent_meshes:
@@ -493,6 +514,7 @@ class LiveLinkRuntime:
                                 obj.type == "MESH"
                                 and in_non_object_mode
                                 and cached_topology is not None
+                                and not materials_changed
                             )
                             evaluated_mesh = evaluated_obj.to_mesh(preserve_all_data_layers=not try_light_mesh)
                             need_full_mesh = False
@@ -505,13 +527,24 @@ class LiveLinkRuntime:
                                         len(evaluated_mesh.loops),
                                         len(evaluated_mesh.polygons),
                                     )
-                                    if try_light_mesh and topology == cached_topology:
+                                    mat_hash = (
+                                        self._mesh_material_index_hash(evaluated_mesh)
+                                        if (mode_category == "EDIT" and len(obj.material_slots) > 1)
+                                        else None
+                                    )
+                                    mat_assign_changed = (
+                                        mat_hash is not None
+                                        and self._mesh_mat_hashes.get(mesh_uuid) != mat_hash
+                                    )
+                                    if try_light_mesh and topology == cached_topology and not mat_assign_changed:
                                         metadata, payload = collect_mesh_vertices_update(mesh_uuid, evaluated_mesh)
                                     elif try_light_mesh:
                                         need_full_mesh = True
                                     else:
                                         metadata, payload = collect_mesh_update(mesh_uuid, evaluated_mesh)
                                         self._mesh_topologies[mesh_uuid] = topology
+                                        if mat_hash is not None:
+                                            self._mesh_mat_hashes[mesh_uuid] = mat_hash
                             finally:
                                 evaluated_obj.to_mesh_clear()
                             if need_full_mesh:
@@ -527,6 +560,8 @@ class LiveLinkRuntime:
                                         )
                                         metadata, payload = collect_mesh_update(mesh_uuid, evaluated_mesh)
                                         self._mesh_topologies[mesh_uuid] = topology
+                                        if mode_category == "EDIT" and len(obj.material_slots) > 1:
+                                            self._mesh_mat_hashes[mesh_uuid] = self._mesh_material_index_hash(evaluated_mesh)
                                 finally:
                                     evaluated_obj.to_mesh_clear()
 
@@ -1016,6 +1051,16 @@ class LiveLinkRuntime:
         self._last_view_signature = signature
         return True
 
+    def on_view3d_draw(self) -> None:
+        """Synchronously push viewport camera changes on every Blender 3D redraw (0ms timer lag)."""
+        if not self._registered or self.control is None or self._history_transition:
+            return
+        try:
+            if self.publish_view_update():
+                self._last_activity_time = perf_counter()
+        except Exception:
+            pass
+
     def _send_write_ack(
         self, client, command: dict, ok: bool, error: str, target_uuid: str, result=None, stdout: str = ""
     ) -> None:
@@ -1324,6 +1369,10 @@ def _remove_handler(handler_list, callback):
 
 def _timer_tick():
     return runtime.timer_tick()
+
+
+def _on_view3d_draw():
+    runtime.on_view3d_draw()
 
 
 @persistent

@@ -75,9 +75,10 @@ def _mesh_binary(mesh) -> tuple[bytearray | bytes, dict]:
 
     uv_layer = mesh.uv_layers.active if hasattr(mesh, "uv_layers") else None
     has_uv = uv_layer is not None and loop_count > 0 and triangle_count > 0
+    per_corner_normals = hasattr(mesh, "corner_normals") and loop_count > 0 and triangle_count > 0
 
     coordinates_bytes = vertex_count * 12
-    normals_bytes = vertex_count * 12
+    normals_bytes = (index_count * 12) if per_corner_normals else (vertex_count * 12)
     indices_bytes = index_count * 4
     material_indices_bytes = triangle_count * 4
     uvs_bytes = (loop_count * 8) if has_uv else 0
@@ -99,7 +100,14 @@ def _mesh_binary(mesh) -> tuple[bytearray | bytes, dict]:
             coords = np.frombuffer(view[offset:offset + coordinates_bytes], dtype=np.float32)
             mesh.vertices.foreach_get("co", coords)
         offset += coordinates_bytes
-        if vertex_count:
+        if per_corner_normals:
+            loop_normals = np.empty(loop_count * 3, dtype=np.float32)
+            mesh.corner_normals.foreach_get("vector", loop_normals)
+            tri_loops_arr = np.empty(index_count, dtype=np.uint32)
+            mesh.loop_triangles.foreach_get("loops", tri_loops_arr)
+            dst_normals = np.frombuffer(view[offset:offset + normals_bytes], dtype=np.float32).reshape(index_count, 3)
+            dst_normals[:] = loop_normals.reshape(loop_count, 3)[tri_loops_arr]
+        elif vertex_count:
             normals = np.frombuffer(view[offset:offset + normals_bytes], dtype=np.float32)
             mesh.vertices.foreach_get("normal", normals)
         offset += normals_bytes
@@ -120,16 +128,30 @@ def _mesh_binary(mesh) -> tuple[bytearray | bytes, dict]:
         payload: bytearray | bytes = buffer
     else:
         coordinates = array("f", [0.0]) * (vertex_count * 3)
-        normals = array("f", [0.0]) * (vertex_count * 3)
         indices = array("I", [0]) * index_count
         mat_indices = array("i", [0]) * triangle_count
         if vertex_count:
             mesh.vertices.foreach_get("co", coordinates)
-            mesh.vertices.foreach_get("normal", normals)
         if index_count:
             mesh.loop_triangles.foreach_get("vertices", indices)
         if triangle_count:
             mesh.loop_triangles.foreach_get("material_index", mat_indices)
+        if per_corner_normals:
+            loop_normals = array("f", [0.0]) * (loop_count * 3)
+            tri_loops_arr = array("I", [0]) * index_count
+            mesh.corner_normals.foreach_get("vector", loop_normals)
+            mesh.loop_triangles.foreach_get("loops", tri_loops_arr)
+            normals = array("f", [0.0]) * (index_count * 3)
+            for idx_pos, lp in enumerate(tri_loops_arr):
+                src_i = lp * 3
+                dst_i = idx_pos * 3
+                normals[dst_i] = loop_normals[src_i]
+                normals[dst_i + 1] = loop_normals[src_i + 1]
+                normals[dst_i + 2] = loop_normals[src_i + 2]
+        else:
+            normals = array("f", [0.0]) * (vertex_count * 3)
+            if vertex_count:
+                mesh.vertices.foreach_get("normal", normals)
         chunks = [coordinates.tobytes(), normals.tobytes(), indices.tobytes(), mat_indices.tobytes()]
         if has_uv:
             uvs = array("f", [0.0]) * (loop_count * 2)
@@ -146,6 +168,7 @@ def _mesh_binary(mesh) -> tuple[bytearray | bytes, dict]:
         "triangle_count": triangle_count,
         "loop_count": loop_count,
         "has_uv": has_uv,
+        "per_corner_normals": per_corner_normals,
         "coordinates_bytes": coordinates_bytes,
         "normals_bytes": normals_bytes,
         "indices_bytes": indices_bytes,

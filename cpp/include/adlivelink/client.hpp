@@ -58,7 +58,8 @@ struct SessionInfo {
 struct MeshData {
     std::string mesh_uuid;
     std::vector<float> positions;        // V * 3 (x, y, z)
-    std::vector<float> normals;          // V * 3 (nx, ny, nz)
+    std::vector<float> normals;          // V * 3 (vertex) or I * 3 (per_corner_normals)
+    bool per_corner_normals = false;
     std::vector<uint32_t> indices;       // T * 3 (pre-triangulated vertex indices)
     std::vector<int32_t> material_indices; // T (per-triangle material slot index)
     std::vector<float> uvs;              // L * 2 (u, v) when has_uv == true
@@ -240,6 +241,13 @@ struct SceneState {
     int frame = 0;
     int protocol_version = 0;
     uint64_t revision = 0;
+    uint64_t view_revision = 0;
+    uint64_t transform_revision = 0;
+    uint64_t mesh_revision = 0;
+    uint64_t material_revision = 0;
+    uint64_t light_revision = 0;
+    uint64_t world_revision = 0;
+    uint64_t structure_revision = 0;
 
     void clear_scene() {
         meshes.clear();
@@ -249,6 +257,13 @@ struct SceneState {
         scene_objects.clear();
         world = WorldData{};
         ++revision;
+        ++view_revision;
+        ++transform_revision;
+        ++mesh_revision;
+        ++material_revision;
+        ++light_revision;
+        ++world_revision;
+        ++structure_revision;
     }
 };
 
@@ -539,6 +554,25 @@ struct SharedMemoryView {
         name = new_name;
         return true;
     }
+
+    // Verifies after memcpy that the writer has not wrapped around and overwritten [offset, ...).
+    bool verify_ring_slice(size_t offset, uint32_t msg_generation) const {
+        if (!address) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const auto* bytes = static_cast<const std::byte*>(address);
+        if (std::memcmp(bytes, "ADLLRING", 8) != 0) {
+            return true; // Legacy ring buffer without header
+        }
+        uint64_t state = 0;
+        std::memcpy(&state, bytes + 8, sizeof(uint64_t));
+        const uint32_t cur_gen = static_cast<uint32_t>((state >> 32) & 0xFFFFFFFFULL);
+        const uint32_t cur_end = static_cast<uint32_t>(state & 0xFFFFFFFFULL);
+        if (cur_gen == msg_generation) return true;
+        if (cur_gen == static_cast<uint32_t>(msg_generation + 1U) && static_cast<size_t>(cur_end) <= offset) {
+            return true;
+        }
+        return false;
+    }
 };
 
 struct ParsedMessage {
@@ -554,6 +588,7 @@ struct ParsedMessage {
     std::string_view light_type;
     std::string_view environment_texture;
     std::string_view shared_memory;
+    std::string_view shm_name;
     std::string_view projection;
     std::string_view source;
     std::string_view custom_properties_json;
@@ -573,6 +608,7 @@ struct ParsedMessage {
     bool is_instance = false;
     bool use_nodes = false;
     bool has_uv = false;
+    bool per_corner_normals = false;
     int protocol_version = 0;
     int frame = 0;
     double fov_degrees = 45.0;
@@ -587,6 +623,9 @@ struct ParsedMessage {
     double strength = 1.0;
     size_t offset = 0;
     size_t size = 0;
+    size_t shm_total_size = 0;
+    uint32_t shm_generation = 0;
+    bool has_shm_generation = false;
     size_t vertex_count = 0;
     size_t index_count = 0;
     size_t triangle_count = 0;
@@ -599,6 +638,47 @@ struct ParsedMessage {
     size_t triangle_loops_bytes = 0;
     bool has_shm_region = false;
 };
+
+inline void parse_shm_object(const char*& p, const char* end, ParsedMessage& msg) {
+    skip_ws(p, end);
+    if (p >= end || *p != '{') return;
+    ++p;
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end || *p == '}') {
+            if (p < end) ++p;
+            return;
+        }
+        std::string_view key;
+        if (!read_json_string(p, end, key)) return;
+        skip_ws(p, end);
+        if (p >= end || *p != ':') return;
+        ++p;
+        skip_ws(p, end);
+        if (p >= end) return;
+        if (*p == '"') {
+            std::string_view val;
+            if (!read_json_string(p, end, val)) return;
+            if (key == "name") msg.shm_name = val;
+        } else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) {
+            char* next = nullptr;
+            const double num = std::strtod(p, &next);
+            if (next == p) {
+                skip_json_value(p, end);
+            } else {
+                p = next;
+                if (key == "offset") { msg.offset = static_cast<size_t>(num); msg.has_shm_region = true; }
+                else if (key == "size") msg.size = static_cast<size_t>(num);
+                else if (key == "total_size") msg.shm_total_size = static_cast<size_t>(num);
+                else if (key == "generation") { msg.shm_generation = static_cast<uint32_t>(num); msg.has_shm_generation = true; }
+            }
+        } else {
+            skip_json_value(p, end);
+        }
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+}
 
 inline void parse_json_object(const char*& p, const char* end, ParsedMessage& msg) {
     skip_ws(p, end);
@@ -632,6 +712,8 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
                 const char* obj_start = p;
                 skip_json_value(p, end);
                 msg.custom_properties_json = std::string_view(obj_start, static_cast<size_t>(p - obj_start));
+            } else if (key == "shared_memory") {
+                parse_shm_object(p, end, msg);
             } else {
                 parse_json_object(p, end, msg);
             }
@@ -673,6 +755,7 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
             if (key == "is_instance") msg.is_instance = val;
             else if (key == "use_nodes") msg.use_nodes = val;
             else if (key == "has_uv") msg.has_uv = val;
+            else if (key == "per_corner_normals") msg.per_corner_normals = val;
             else if (key == "ok") msg.ok = val;
         } else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) {
             char* next = nullptr;
@@ -1249,13 +1332,54 @@ private:
         return true;
     }
 
-    void apply_mesh_update(const detail::ParsedMessage& msg) {
-        if (msg.mesh_uuid.empty() || !msg.has_shm_region || !shm_.address) return;
+    struct DecodedMeshUpdate {
+        std::string mesh_uuid;
+        bool vertices_only = false;
+        MeshData full_mesh;
+        std::vector<float> positions_only;
+    };
+
+    void trigger_torn_recovery() {
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_torn_recovery_).count() >= 500) {
+            last_torn_recovery_ = now;
+            request_snapshot();
+        }
+    }
+
+    bool read_shm_payload(const detail::ParsedMessage& msg, size_t required_bytes, std::vector<std::byte>& out) {
+        if (!msg.has_shm_region || required_bytes > msg.size) return false;
+        out.resize(required_bytes);
+        if (required_bytes == 0) return true;
+
+        if (!msg.shm_name.empty() && msg.shm_name != shm_.name) {
+            detail::SharedMemoryView blob;
+            if (!blob.open(std::string(msg.shm_name))) return false;
+            const auto* base = static_cast<const std::byte*>(blob.address) + msg.offset;
+            std::memcpy(out.data(), base, required_bytes);
+            return true;
+        }
+
+        if (!shm_.address) return false;
+        const auto* base = static_cast<const std::byte*>(shm_.address) + msg.offset;
+        std::memcpy(out.data(), base, required_bytes);
+        if (msg.has_shm_generation && !shm_.verify_ring_slice(msg.offset, msg.shm_generation)) {
+            trigger_torn_recovery();
+            return false;
+        }
+        return true;
+    }
+
+    bool decode_mesh_update(const detail::ParsedMessage& msg, DecodedMeshUpdate& out) {
+        if (msg.mesh_uuid.empty() || !msg.has_shm_region) return false;
         const size_t total = msg.coordinates_bytes + msg.normals_bytes + msg.indices_bytes +
                              msg.material_indices_bytes + msg.uvs_bytes + msg.triangle_loops_bytes;
-        if (total > msg.size) return;
+        if (total > msg.size) return false;
 
-        const auto* base = static_cast<const std::byte*>(shm_.address) + msg.offset;
+        std::vector<std::byte> raw;
+        if (!read_shm_payload(msg, total, raw)) return false;
+
+        const std::byte* base = raw.data();
         size_t off = 0;
 
         MeshData mesh;
@@ -1268,7 +1392,12 @@ private:
         }
         off += msg.coordinates_bytes;
 
-        if (msg.normals_bytes >= msg.vertex_count * 3 * sizeof(float)) {
+        if (msg.per_corner_normals && msg.normals_bytes >= msg.index_count * 3 * sizeof(float)) {
+            mesh.per_corner_normals = true;
+            mesh.normals.resize(msg.index_count * 3);
+            if (!mesh.normals.empty()) std::memcpy(mesh.normals.data(), base + off, msg.index_count * 3 * sizeof(float));
+        } else if (msg.normals_bytes >= msg.vertex_count * 3 * sizeof(float)) {
+            mesh.per_corner_normals = false;
             mesh.normals.resize(msg.vertex_count * 3);
             if (!mesh.normals.empty()) std::memcpy(mesh.normals.data(), base + off, msg.vertex_count * 3 * sizeof(float));
         }
@@ -1298,176 +1427,250 @@ private:
             if (!mesh.triangle_loops.empty()) std::memcpy(mesh.triangle_loops.data(), base + off, msg.index_count * sizeof(uint32_t));
         }
 
-        uint64_t rev = 0;
-        {
-            std::lock_guard lock(mutex_);
-            auto& dst = scene_.meshes[mesh.mesh_uuid];
-            mesh.vertex_revision = dst.vertex_revision + 1;
-            mesh.topology_revision = dst.topology_revision + 1;
-            dst = std::move(mesh);
-            rev = ++scene_.revision;
-        }
-        notify_update(rev);
+        out.mesh_uuid = mesh.mesh_uuid;
+        out.vertices_only = false;
+        out.full_mesh = std::move(mesh);
+        return true;
     }
 
-    void apply_mesh_vertices_update(const detail::ParsedMessage& msg) {
-        if (msg.mesh_uuid.empty() || !msg.has_shm_region || !shm_.address) return;
-        if (msg.coordinates_bytes > msg.size || msg.vertex_count * 3 * sizeof(float) > msg.coordinates_bytes) return;
-        const auto* base = static_cast<const std::byte*>(shm_.address) + msg.offset;
-        uint64_t rev = 0;
-        {
-            std::lock_guard lock(mutex_);
-            auto it = scene_.meshes.find(std::string(msg.mesh_uuid));
-            if (it == scene_.meshes.end()) return;
-            it->second.positions.resize(msg.vertex_count * 3);
-            if (!it->second.positions.empty()) {
-                std::memcpy(it->second.positions.data(), base, msg.vertex_count * 3 * sizeof(float));
-            }
-            ++it->second.vertex_revision;
-            rev = ++scene_.revision;
+    bool decode_mesh_vertices_update(const detail::ParsedMessage& msg, DecodedMeshUpdate& out) {
+        if (msg.mesh_uuid.empty() || !msg.has_shm_region) return false;
+        const size_t required = msg.vertex_count * 3 * sizeof(float);
+        if (msg.coordinates_bytes > msg.size || required > msg.coordinates_bytes) return false;
+
+        std::vector<std::byte> raw;
+        if (!read_shm_payload(msg, required, raw)) return false;
+
+        out.mesh_uuid = std::string(msg.mesh_uuid);
+        out.vertices_only = true;
+        out.positions_only.resize(msg.vertex_count * 3);
+        if (required > 0) {
+            std::memcpy(out.positions_only.data(), raw.data(), required);
         }
-        notify_update(rev);
+        return true;
     }
 
-    void apply_message(std::string_view line, SOCKET sock) {
-        detail::ParsedMessage msg{};
-        const char* p = line.data();
-        const char* end = line.data() + line.size();
-        detail::parse_json_object(p, end, msg);
-        if (msg.event.empty()) return;
-
-        if (msg.event == "READY") {
-            if (!msg.shared_memory.empty()) shm_.open(std::string(msg.shared_memory));
-            {
-                std::lock_guard lock(mutex_);
-                scene_.protocol_version = msg.protocol_version;
-            }
-            const char req[] = "{\"event\":\"REQUEST_SNAPSHOT\"}\n";
-            send(sock, req, static_cast<int>(sizeof(req) - 1), 0);
-            return;
-        }
+    void apply_message_locked(const detail::ParsedMessage& msg, bool& changed) {
         if (msg.event == "SCENE_LOADED") {
-            uint64_t rev = 0;
-            {
-                std::lock_guard lock(mutex_);
-                scene_.clear_scene();
-                rev = scene_.revision;
+            scene_.clear_scene();
+            changed = true;
+        } else if (msg.event == "VIEW_UPDATE") {
+            scene_.view.source = std::string(msg.source);
+            scene_.view.orthographic = (msg.projection == "ORTHO");
+            if (msg.has_matrix) scene_.view.matrix_world = msg.matrix_world;
+            scene_.view.fov_degrees = static_cast<float>(msg.fov_degrees);
+            scene_.view.lens_mm = static_cast<float>(msg.lens_mm);
+            scene_.view.sensor_width_mm = static_cast<float>(msg.sensor_width_mm);
+            scene_.view.ortho_scale = static_cast<float>(msg.ortho_scale);
+            scene_.view.clip_start = static_cast<float>(msg.clip_start);
+            scene_.view.clip_end = static_cast<float>(msg.clip_end);
+            ++scene_.view_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "INSTANCE_UPDATE" && !msg.object_uuid.empty() && !msg.mesh_uuid.empty()) {
+            auto& inst = scene_.instances[std::string(msg.object_uuid)];
+            inst.object_uuid = std::string(msg.object_uuid);
+            inst.source_uuid = std::string(msg.source_uuid);
+            inst.mesh_uuid = std::string(msg.mesh_uuid);
+            inst.object_type = std::string(msg.object_type);
+            inst.name = std::string(msg.name);
+            inst.is_instance = msg.is_instance;
+            if (msg.has_material_uuids) inst.material_uuids = msg.material_uuids;
+            if (msg.has_matrix) inst.matrix_world = msg.matrix_world;
+            ++scene_.structure_revision;
+            ++scene_.transform_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "OBJECT_TRANSFORM" && !msg.object_uuid.empty() && msg.has_matrix) {
+            const std::string id(msg.object_uuid);
+            if (auto it = scene_.instances.find(id); it != scene_.instances.end()) {
+                it->second.matrix_world = msg.matrix_world;
+                ++scene_.transform_revision;
+                ++scene_.revision;
+                changed = true;
+            } else if (auto oit = scene_.scene_objects.find(id); oit != scene_.scene_objects.end()) {
+                oit->second.matrix_world = msg.matrix_world;
+                ++scene_.transform_revision;
+                ++scene_.revision;
+                changed = true;
             }
-            notify_update(rev);
-            return;
+        } else if (msg.event == "OBJECT_DELETE" && !msg.object_uuid.empty()) {
+            const std::string id(msg.object_uuid);
+            scene_.instances.erase(id);
+            scene_.scene_objects.erase(id);
+            ++scene_.structure_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "MESH_DELETE" && !msg.mesh_uuid.empty()) {
+            scene_.meshes.erase(std::string(msg.mesh_uuid));
+            ++scene_.mesh_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "MATERIAL_UPDATE" && !msg.material_uuid.empty()) {
+            auto& mat = scene_.materials[std::string(msg.material_uuid)];
+            mat.material_uuid = std::string(msg.material_uuid);
+            mat.name = std::string(msg.name);
+            if (msg.has_color) mat.base_color = msg.color;
+            mat.metallic = static_cast<float>(msg.metallic);
+            mat.roughness = static_cast<float>(msg.roughness);
+            mat.use_nodes = msg.use_nodes;
+            mat.custom_properties_json = msg.custom_properties_json.empty()
+                ? std::string("{}")
+                : std::string(msg.custom_properties_json);
+            ++scene_.material_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "MATERIAL_DELETE" && !msg.material_uuid.empty()) {
+            scene_.materials.erase(std::string(msg.material_uuid));
+            ++scene_.material_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "LIGHT_UPDATE" && !msg.object_uuid.empty()) {
+            auto& l = scene_.lights[std::string(msg.object_uuid)];
+            l.object_uuid = std::string(msg.object_uuid);
+            l.data_uuid = std::string(msg.data_uuid);
+            l.name = std::string(msg.name);
+            l.light_type = std::string(msg.light_type);
+            if (msg.has_color) l.color = {msg.color[0], msg.color[1], msg.color[2]};
+            l.energy = static_cast<float>(msg.energy);
+            if (msg.has_matrix) l.matrix_world = msg.matrix_world;
+            ++scene_.light_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "LIGHT_DELETE" && !msg.object_uuid.empty()) {
+            scene_.lights.erase(std::string(msg.object_uuid));
+            ++scene_.light_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "WORLD_UPDATE") {
+            scene_.world.world_uuid = std::string(msg.world_uuid);
+            scene_.world.name = std::string(msg.name);
+            if (msg.has_color) scene_.world.color = {msg.color[0], msg.color[1], msg.color[2]};
+            scene_.world.strength = static_cast<float>(msg.strength);
+            scene_.world.environment_texture = std::string(msg.environment_texture);
+            ++scene_.world_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "SCENE_OBJECT_UPDATE" && !msg.object_uuid.empty()) {
+            auto& obj = scene_.scene_objects[std::string(msg.object_uuid)];
+            obj.object_uuid = std::string(msg.object_uuid);
+            obj.object_type = std::string(msg.object_type);
+            obj.name = std::string(msg.name);
+            obj.data_uuid = std::string(msg.data_uuid);
+            if (msg.has_matrix) obj.matrix_world = msg.matrix_world;
+            ++scene_.structure_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "FRAME_CHANGE") {
+            scene_.frame = msg.frame;
+            ++scene_.revision;
+            changed = true;
         }
-        if (msg.event == "WRITE_ACK") {
-            WriteAck ack;
-            ack.request_id = std::string(msg.request_id);
-            ack.command = std::string(msg.command);
-            ack.uuid = std::string(msg.uuid);
-            ack.error = detail::json_unescape(msg.error);
-            ack.result_json = std::string(msg.result_json);
-            ack.stdout_text = detail::json_unescape(msg.stdout_text);
-            ack.ok = msg.ok;
-            notify_write_ack(ack);
-            return;
-        }
-        if (msg.event == "MESH_UPDATE") {
-            apply_mesh_update(msg);
-            return;
-        }
-        if (msg.event == "MESH_VERTICES_UPDATE") {
-            apply_mesh_vertices_update(msg);
-            return;
+    }
+
+    struct BatchItem {
+        bool is_mesh = false;
+        detail::ParsedMessage msg{};
+        DecodedMeshUpdate mesh{};
+    };
+
+    void process_message_batch(const std::vector<std::string_view>& lines, SOCKET sock) {
+        if (lines.empty()) return;
+
+        std::vector<BatchItem> batch;
+        batch.reserve(lines.size());
+        std::vector<WriteAck> acks;
+
+        // Parse JSON and copy shared-memory payloads OUTSIDE scene mutex.
+        for (std::string_view line : lines) {
+            detail::ParsedMessage msg{};
+            const char* p = line.data();
+            const char* end = line.data() + line.size();
+            detail::parse_json_object(p, end, msg);
+            if (msg.event.empty()) continue;
+
+            if (msg.event == "READY") {
+                if (!msg.shared_memory.empty()) shm_.open(std::string(msg.shared_memory));
+                {
+                    std::lock_guard lock(mutex_);
+                    scene_.protocol_version = msg.protocol_version;
+                }
+                const char req[] = "{\"event\":\"REQUEST_SNAPSHOT\"}\n";
+                send(sock, req, static_cast<int>(sizeof(req) - 1), 0);
+                continue;
+            }
+            if (msg.event == "WRITE_ACK") {
+                WriteAck ack;
+                ack.request_id = std::string(msg.request_id);
+                ack.command = std::string(msg.command);
+                ack.uuid = std::string(msg.uuid);
+                ack.error = detail::json_unescape(msg.error);
+                ack.result_json = std::string(msg.result_json);
+                ack.stdout_text = detail::json_unescape(msg.stdout_text);
+                ack.ok = msg.ok;
+                acks.push_back(std::move(ack));
+                continue;
+            }
+            if (msg.event == "MESH_UPDATE") {
+                BatchItem item{};
+                item.is_mesh = true;
+                if (decode_mesh_update(msg, item.mesh)) {
+                    batch.push_back(std::move(item));
+                }
+                continue;
+            }
+            if (msg.event == "MESH_VERTICES_UPDATE") {
+                BatchItem item{};
+                item.is_mesh = true;
+                if (decode_mesh_vertices_update(msg, item.mesh)) {
+                    batch.push_back(std::move(item));
+                }
+                continue;
+            }
+            BatchItem item{};
+            item.is_mesh = false;
+            item.msg = std::move(msg);
+            batch.push_back(std::move(item));
         }
 
+        for (const auto& ack : acks) {
+            notify_write_ack(ack);
+        }
+
+        if (batch.empty()) return;
+
+        // Apply the entire batch under a single lock acquisition.
+        bool changed = false;
         uint64_t rev = 0;
         {
             std::lock_guard lock(mutex_);
-            if (msg.event == "VIEW_UPDATE") {
-                scene_.view.source = std::string(msg.source);
-                scene_.view.orthographic = (msg.projection == "ORTHO");
-                if (msg.has_matrix) scene_.view.matrix_world = msg.matrix_world;
-                scene_.view.fov_degrees = static_cast<float>(msg.fov_degrees);
-                scene_.view.lens_mm = static_cast<float>(msg.lens_mm);
-                scene_.view.sensor_width_mm = static_cast<float>(msg.sensor_width_mm);
-                scene_.view.ortho_scale = static_cast<float>(msg.ortho_scale);
-                scene_.view.clip_start = static_cast<float>(msg.clip_start);
-                scene_.view.clip_end = static_cast<float>(msg.clip_end);
-                rev = ++scene_.revision;
-            } else if (msg.event == "INSTANCE_UPDATE" && !msg.object_uuid.empty() && !msg.mesh_uuid.empty()) {
-                auto& inst = scene_.instances[std::string(msg.object_uuid)];
-                inst.object_uuid = std::string(msg.object_uuid);
-                inst.source_uuid = std::string(msg.source_uuid);
-                inst.mesh_uuid = std::string(msg.mesh_uuid);
-                inst.object_type = std::string(msg.object_type);
-                inst.name = std::string(msg.name);
-                inst.is_instance = msg.is_instance;
-                if (msg.has_material_uuids) inst.material_uuids = std::move(msg.material_uuids);
-                if (msg.has_matrix) inst.matrix_world = msg.matrix_world;
-                rev = ++scene_.revision;
-            } else if (msg.event == "OBJECT_TRANSFORM" && !msg.object_uuid.empty() && msg.has_matrix) {
-                const std::string id(msg.object_uuid);
-                if (auto it = scene_.instances.find(id); it != scene_.instances.end()) {
-                    it->second.matrix_world = msg.matrix_world;
-                    rev = ++scene_.revision;
-                } else if (auto oit = scene_.scene_objects.find(id); oit != scene_.scene_objects.end()) {
-                    oit->second.matrix_world = msg.matrix_world;
-                    rev = ++scene_.revision;
+            for (auto& item : batch) {
+                if (item.is_mesh) {
+                    if (item.mesh.vertices_only) {
+                        auto it = scene_.meshes.find(item.mesh.mesh_uuid);
+                        if (it != scene_.meshes.end()) {
+                            it->second.positions = std::move(item.mesh.positions_only);
+                            ++it->second.vertex_revision;
+                            ++scene_.mesh_revision;
+                            ++scene_.revision;
+                            changed = true;
+                        }
+                    } else {
+                        auto& dst = scene_.meshes[item.mesh.mesh_uuid];
+                        item.mesh.full_mesh.vertex_revision = dst.vertex_revision + 1;
+                        item.mesh.full_mesh.topology_revision = dst.topology_revision + 1;
+                        dst = std::move(item.mesh.full_mesh);
+                        ++scene_.mesh_revision;
+                        ++scene_.revision;
+                        changed = true;
+                    }
+                } else {
+                    apply_message_locked(item.msg, changed);
                 }
-            } else if (msg.event == "OBJECT_DELETE" && !msg.object_uuid.empty()) {
-                const std::string id(msg.object_uuid);
-                scene_.instances.erase(id);
-                scene_.scene_objects.erase(id);
-                rev = ++scene_.revision;
-            } else if (msg.event == "MESH_DELETE" && !msg.mesh_uuid.empty()) {
-                scene_.meshes.erase(std::string(msg.mesh_uuid));
-                rev = ++scene_.revision;
-            } else if (msg.event == "MATERIAL_UPDATE" && !msg.material_uuid.empty()) {
-                auto& mat = scene_.materials[std::string(msg.material_uuid)];
-                mat.material_uuid = std::string(msg.material_uuid);
-                mat.name = std::string(msg.name);
-                if (msg.has_color) mat.base_color = msg.color;
-                mat.metallic = static_cast<float>(msg.metallic);
-                mat.roughness = static_cast<float>(msg.roughness);
-                mat.use_nodes = msg.use_nodes;
-                mat.custom_properties_json = msg.custom_properties_json.empty()
-                    ? std::string("{}")
-                    : std::string(msg.custom_properties_json);
-                rev = ++scene_.revision;
-            } else if (msg.event == "MATERIAL_DELETE" && !msg.material_uuid.empty()) {
-                scene_.materials.erase(std::string(msg.material_uuid));
-                rev = ++scene_.revision;
-            } else if (msg.event == "LIGHT_UPDATE" && !msg.object_uuid.empty()) {
-                auto& l = scene_.lights[std::string(msg.object_uuid)];
-                l.object_uuid = std::string(msg.object_uuid);
-                l.data_uuid = std::string(msg.data_uuid);
-                l.name = std::string(msg.name);
-                l.light_type = std::string(msg.light_type);
-                if (msg.has_color) l.color = {msg.color[0], msg.color[1], msg.color[2]};
-                l.energy = static_cast<float>(msg.energy);
-                if (msg.has_matrix) l.matrix_world = msg.matrix_world;
-                rev = ++scene_.revision;
-            } else if (msg.event == "LIGHT_DELETE" && !msg.object_uuid.empty()) {
-                scene_.lights.erase(std::string(msg.object_uuid));
-                rev = ++scene_.revision;
-            } else if (msg.event == "WORLD_UPDATE") {
-                scene_.world.world_uuid = std::string(msg.world_uuid);
-                scene_.world.name = std::string(msg.name);
-                if (msg.has_color) scene_.world.color = {msg.color[0], msg.color[1], msg.color[2]};
-                scene_.world.strength = static_cast<float>(msg.strength);
-                scene_.world.environment_texture = std::string(msg.environment_texture);
-                rev = ++scene_.revision;
-            } else if (msg.event == "SCENE_OBJECT_UPDATE" && !msg.object_uuid.empty()) {
-                auto& obj = scene_.scene_objects[std::string(msg.object_uuid)];
-                obj.object_uuid = std::string(msg.object_uuid);
-                obj.object_type = std::string(msg.object_type);
-                obj.name = std::string(msg.name);
-                obj.data_uuid = std::string(msg.data_uuid);
-                if (msg.has_matrix) obj.matrix_world = msg.matrix_world;
-                rev = ++scene_.revision;
-            } else if (msg.event == "FRAME_CHANGE") {
-                scene_.frame = msg.frame;
-                rev = ++scene_.revision;
             }
+            if (changed) rev = scene_.revision;
         }
-        if (rev != 0) notify_update(rev);
+        if (changed) notify_update(rev);
     }
 
     void receive_loop() {
@@ -1561,11 +1764,17 @@ private:
                 if (n == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT) continue;
                 if (n <= 0) break;
                 pending.append(buf.data(), static_cast<size_t>(n));
+                std::vector<std::string_view> lines;
                 size_t start = 0;
                 size_t nl = 0;
                 while ((nl = pending.find('\n', start)) != std::string::npos) {
-                    apply_message(std::string_view(pending.data() + start, nl - start), sock);
+                    if (nl > start) {
+                        lines.emplace_back(pending.data() + start, nl - start);
+                    }
                     start = nl + 1;
+                }
+                if (!lines.empty()) {
+                    process_message_batch(lines, sock);
                 }
                 if (start > 0) pending.erase(0, start);
             }
@@ -1606,6 +1815,7 @@ private:
     size_t total_sessions_ = 0;
     detail::SharedMemoryView shm_;
     detail::SharedMemoryWriter write_shm_;
+    std::chrono::steady_clock::time_point last_torn_recovery_{};
     std::mutex send_mutex_;
     SOCKET active_sock_ = INVALID_SOCKET;
     std::mutex callback_mutex_;
