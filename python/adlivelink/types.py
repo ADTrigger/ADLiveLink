@@ -25,12 +25,13 @@ class SessionInfo:
 class MeshData:
     mesh_uuid: str
     positions: np.ndarray        # float32 (V, 3)
-    normals: np.ndarray          # float32 (V, 3)
+    normals: np.ndarray          # float32 (V, 3) per-vertex, or (T*3, 3) per-corner when per_corner_normals
     indices: np.ndarray          # uint32  (T, 3)
     material_indices: np.ndarray # int32   (T,)
     uvs: np.ndarray | None = None            # float32 (L, 2)
     triangle_loops: np.ndarray | None = None # uint32  (T, 3)
     has_uv: bool = False
+    per_corner_normals: bool = False
     vertex_revision: int = 0
     topology_revision: int = 0
 
@@ -67,6 +68,13 @@ class WriteAck:
     error: str = ""
     result: Any = None
     stdout: str = ""
+
+
+@dataclass(slots=True)
+class AppMessage:
+    channel: str
+    payload: Any
+    request_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -114,14 +122,74 @@ class ViewState:
 
 
 @dataclass(slots=True)
+class SceneInfo:
+    scene_uuid: str = ""
+    name: str = ""
+    fps: int = 24
+    fps_base: float = 1.0
+    effective_fps: float = 24.0
+    frame_current: int = 1
+    frame_subframe: float = 0.0
+    frame_start: int = 1
+    frame_end: int = 250
+    frame_step: int = 1
+    frame_count: int = 250
+    duration_seconds: float = 250.0 / 24.0
+    use_preview_range: bool = False
+    frame_preview_start: int = 1
+    frame_preview_end: int = 250
+    resolution_x: int = 1920
+    resolution_y: int = 1080
+    resolution_percentage: int = 100
+    pixel_aspect_x: float = 1.0
+    pixel_aspect_y: float = 1.0
+    render_engine: str = ""
+    active_camera_uuid: str | None = None
+    unit_system: str = "METRIC"
+    unit_scale_length: float = 1.0
+    view_transform: str = ""
+    look: str = ""
+    exposure: float = 0.0
+    gamma: float = 1.0
+    custom_properties: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def effective_resolution_x(self) -> int:
+        return max(1, (self.resolution_x * self.resolution_percentage) // 100)
+
+    @property
+    def effective_resolution_y(self) -> int:
+        return max(1, (self.resolution_y * self.resolution_percentage) // 100)
+
+
+@dataclass(slots=True)
+class ModifierData:
+    index: int
+    name: str
+    type: str
+    show_viewport: bool = True
+    show_render: bool = True
+    show_in_editmode: bool = True
+    show_on_cage: bool = False
+    is_active: bool = False
+    node_group_uuid: str | None = None
+    node_group_name: str | None = None
+    properties: dict[str, Any] = field(default_factory=dict)
+    node_inputs: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class SceneSnapshot:
     meshes: dict[str, MeshData] = field(default_factory=dict)
     instances: dict[str, InstanceData] = field(default_factory=dict)
     materials: dict[str, MaterialData] = field(default_factory=dict)
     lights: dict[str, LightData] = field(default_factory=dict)
     scene_objects: dict[str, SceneObjectData] = field(default_factory=dict)
-    world: WorldData = field(default_factory=WorldData)
+    modifiers: dict[str, list[ModifierData]] = field(default_factory=dict)
+    world: WorldData | None = field(default_factory=WorldData)
     view: ViewState = field(default_factory=ViewState)
+    scene_info: SceneInfo = field(default_factory=SceneInfo)
     frame: int = 0
     protocol_version: int = 2
+    capabilities: frozenset[str] = frozenset()
     revision: int = 0

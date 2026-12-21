@@ -1,0 +1,425 @@
+"""L2 syncer for instances, transforms, materials, lights, non-mesh objects, and modifiers (topic: render_instances)."""
+
+from __future__ import annotations
+
+import json
+
+import bpy
+
+from .extractor import (
+    MESH_CONVERTIBLE_TYPES,
+    collect_light_update,
+    collect_material_update,
+    collect_object_modifiers_update,
+    collect_scene_object_update,
+)
+from .uuid_registry import ensure_unique_uuid
+
+MODIFIER_DEEP_POLL_INTERVAL = 2.5
+
+
+class RenderInstancesSyncer:
+    """Tracks and publishes instance bindings, transforms, materials, lights, scene objects, and modifiers."""
+
+    def __init__(self) -> None:
+        self.known_instances: dict[int, set[str]] = {}
+        self.instance_meshes: dict[str, str] = {}
+        self.instance_materials: dict[str, tuple] = {}
+        self.object_matrices: dict[str, tuple] = {}
+        self.known_materials: dict[str, tuple] = {}
+        self.known_lights: dict[str, tuple] = {}
+        self.known_scene_objects: dict[str, tuple] = {}
+        self.scene_object_matrices: dict[str, tuple] = {}
+        self.known_modifiers: dict[str, str] = {}
+        self.modifier_quick: dict[int, tuple] = {}
+        self.dirty_materials: set[int] = set()
+        self.dirty_materials_full = False
+        self.dirty_lights: set[int] = set()
+        self.dirty_lights_full = False
+        self.dirty_modifiers: set[int] = set()
+        self.dirty_modifiers_full = False
+        self.dirty_scene_objects: set[int] = set()
+        self.dirty_scene_objects_full = False
+        self.last_material_count = -1
+        self.last_light_count = -1
+        self.last_modifiers_poll = 0.0
+        self.last_modifiers_deep_poll = 0.0
+
+    def reset(self) -> None:
+        self.known_instances.clear()
+        self.instance_meshes.clear()
+        self.instance_materials.clear()
+        self.object_matrices.clear()
+        self.known_materials.clear()
+        self.known_lights.clear()
+        self.known_scene_objects.clear()
+        self.scene_object_matrices.clear()
+        self.known_modifiers.clear()
+        self.modifier_quick.clear()
+        self.clear_dirty()
+        self.last_material_count = -1
+        self.last_light_count = -1
+        self.last_modifiers_poll = 0.0
+        self.last_modifiers_deep_poll = 0.0
+
+    def clear_dirty(self) -> None:
+        self.dirty_materials.clear()
+        self.dirty_materials_full = False
+        self.dirty_lights.clear()
+        self.dirty_lights_full = False
+        self.dirty_modifiers.clear()
+        self.dirty_modifiers_full = False
+        self.dirty_scene_objects.clear()
+        self.dirty_scene_objects_full = False
+
+    def mark_all_dirty(self) -> None:
+        self.dirty_materials_full = True
+        self.dirty_lights_full = True
+        self.dirty_modifiers_full = True
+        self.dirty_scene_objects_full = True
+
+    def has_dirty(self) -> bool:
+        return bool(
+            self.dirty_materials
+            or self.dirty_materials_full
+            or self.dirty_lights
+            or self.dirty_lights_full
+            or self.dirty_modifiers
+            or self.dirty_modifiers_full
+            or self.dirty_scene_objects
+            or self.dirty_scene_objects_full
+        )
+
+    @staticmethod
+    def matrix_signature(obj) -> tuple:
+        return tuple(float(value) for row in obj.matrix_world for value in row)
+
+    @staticmethod
+    def material_signature(payload: dict) -> tuple:
+        custom_props = payload.get("custom_properties") or {}
+        custom_json = json.dumps(custom_props, sort_keys=True, separators=(",", ":")) if custom_props else ""
+        return (
+            payload["name"],
+            tuple(payload["base_color"]),
+            payload["metallic"],
+            payload["roughness"],
+            payload["use_nodes"],
+            custom_json,
+        )
+
+    @staticmethod
+    def light_signature(payload: dict) -> tuple:
+        return (
+            payload["name"],
+            payload["data_uuid"],
+            payload["light_type"],
+            tuple(payload["color"]),
+            payload["energy"],
+            tuple(payload["matrix_world"]),
+            payload.get("shadow_soft_size"),
+            payload.get("angle"),
+            payload.get("spot_size"),
+            payload.get("spot_blend"),
+            payload.get("shape"),
+            payload.get("size"),
+            payload.get("size_y"),
+        )
+
+    @staticmethod
+    def modifiers_signature(payload: dict) -> str:
+        return json.dumps(payload.get("modifiers") or [], sort_keys=True, separators=(",", ":"))
+
+    @staticmethod
+    def modifier_quick_signature(obj) -> tuple:
+        """Cheap stack fingerprint (order, names, types, visibility flags) without RNA reflection."""
+        return tuple(
+            (
+                mod.name,
+                mod.type,
+                bool(getattr(mod, "show_viewport", True)),
+                bool(getattr(mod, "show_render", True)),
+                bool(getattr(mod, "show_in_editmode", True)),
+                bool(getattr(mod, "show_on_cage", False)),
+                bool(getattr(mod, "is_active", False)),
+            )
+            for mod in getattr(obj, "modifiers", ())
+        )
+
+    def modifiers_quick_delta(self, scene) -> set[int] | None:
+        """Return pointers whose cheap stack fingerprint changed; None means rescan all."""
+        current = {}
+        for obj in scene.objects:
+            quick = self.modifier_quick_signature(obj)
+            if not quick:
+                continue
+            current[obj.as_pointer()] = quick
+        if current.keys() != self.modifier_quick.keys():
+            return None
+        return {pointer for pointer, quick in current.items() if self.modifier_quick.get(pointer) != quick}
+
+    def sync_materials(self, control, uuid_owners, *, full_snapshot: bool = False, dirty_pointers=None) -> bool:
+        published = False
+        if dirty_pointers is not None and not full_snapshot:
+            for material in bpy.data.materials:
+                if material.as_pointer() not in dirty_pointers:
+                    continue
+                ensure_unique_uuid(material, uuid_owners)
+                payload = collect_material_update(material)
+                mat_uuid = payload["material_uuid"]
+                sig = self.material_signature(payload)
+                if self.known_materials.get(mat_uuid) != sig:
+                    control.publish(payload)
+                    published = True
+                self.known_materials[mat_uuid] = sig
+            self.last_material_count = len(bpy.data.materials)
+            return published
+        current = {}
+        for material in bpy.data.materials:
+            ensure_unique_uuid(material, uuid_owners)
+            payload = collect_material_update(material)
+            mat_uuid = payload["material_uuid"]
+            sig = self.material_signature(payload)
+            current[mat_uuid] = sig
+            if full_snapshot or self.known_materials.get(mat_uuid) != sig:
+                control.publish(payload)
+                published = True
+        for stale_uuid in set(self.known_materials) - set(current):
+            control.publish({"event": "MATERIAL_DELETE", "material_uuid": stale_uuid})
+            published = True
+        self.known_materials = current
+        self.last_material_count = len(bpy.data.materials)
+        return published
+
+    def sync_modifiers(self, control, uuid_owners, scene, *, full_snapshot: bool = False, dirty_pointers=None) -> bool:
+        if scene is None:
+            return False
+        published = False
+        targeted = dirty_pointers is not None and not full_snapshot
+        if targeted:
+            current = dict(self.known_modifiers)
+            quick_current = dict(self.modifier_quick)
+        else:
+            current = {}
+            quick_current = {}
+        for obj in scene.objects:
+            if targeted and obj.as_pointer() not in dirty_pointers:
+                continue
+            mods = getattr(obj, "modifiers", None)
+            obj_uuid = ensure_unique_uuid(obj, uuid_owners)
+            has_mods = bool(mods)
+            if not has_mods and obj_uuid not in self.known_modifiers:
+                continue
+            if has_mods:
+                quick_current[obj.as_pointer()] = self.modifier_quick_signature(obj)
+            payload = collect_object_modifiers_update(obj)
+            sig = self.modifiers_signature(payload)
+            if has_mods:
+                current[obj_uuid] = sig
+            else:
+                current.pop(obj_uuid, None)
+                quick_current.pop(obj.as_pointer(), None)
+            if full_snapshot or self.known_modifiers.get(obj_uuid) != sig:
+                control.publish(payload)
+                published = True
+        self.known_modifiers = current
+        self.modifier_quick = quick_current
+        return published
+
+    def sync_lights(
+        self, control, uuid_owners, depsgraph, scene, *, full_snapshot: bool = False, dirty_pointers=None
+    ) -> bool:
+        published = False
+        if dirty_pointers is not None and not full_snapshot:
+            for obj in scene.objects:
+                if obj.type != "LIGHT" or obj.data is None:
+                    continue
+                if obj.as_pointer() not in dirty_pointers and obj.data.as_pointer() not in dirty_pointers:
+                    continue
+                ensure_unique_uuid(obj, uuid_owners)
+                ensure_unique_uuid(obj.data, uuid_owners)
+                payload = collect_light_update(obj, depsgraph)
+                light_uuid = payload["object_uuid"]
+                sig = self.light_signature(payload)
+                if self.known_lights.get(light_uuid) != sig:
+                    control.publish(payload)
+                    published = True
+                self.known_lights[light_uuid] = sig
+            self.last_light_count = len(bpy.data.lights)
+            return published
+        current = {}
+        for obj in scene.objects:
+            if obj.type != "LIGHT" or obj.data is None:
+                continue
+            ensure_unique_uuid(obj, uuid_owners)
+            ensure_unique_uuid(obj.data, uuid_owners)
+            payload = collect_light_update(obj, depsgraph)
+            light_uuid = payload["object_uuid"]
+            sig = self.light_signature(payload)
+            current[light_uuid] = sig
+            if full_snapshot or self.known_lights.get(light_uuid) != sig:
+                control.publish(payload)
+                published = True
+        for stale_uuid in set(self.known_lights) - set(current):
+            control.publish({"event": "LIGHT_DELETE", "object_uuid": stale_uuid})
+            published = True
+        self.known_lights = current
+        self.last_light_count = len(bpy.data.lights)
+        return published
+
+    def sync_non_mesh_objects(
+        self, control, uuid_owners, depsgraph, scene, *, full_snapshot: bool = False, dirty_pointers=None
+    ) -> bool:
+        published = False
+        selective = dirty_pointers is not None and not full_snapshot
+        rendered_pointers = set(self.known_instances.keys())
+        current_meta = {}
+        current_matrices = {}
+        for obj in scene.objects:
+            if obj.type == "LIGHT":
+                continue
+            if obj.type in MESH_CONVERTIBLE_TYPES and obj.as_pointer() in rendered_pointers:
+                continue
+            if selective and obj.as_pointer() not in dirty_pointers and (
+                obj.data is None or obj.data.as_pointer() not in dirty_pointers
+            ):
+                continue
+            ensure_unique_uuid(obj, uuid_owners)
+            if obj.data is not None:
+                ensure_unique_uuid(obj.data, uuid_owners)
+            payload = collect_scene_object_update(obj, depsgraph)
+            obj_uuid = payload["object_uuid"]
+            cam_info = payload.get("camera")
+            meta_sig = (
+                payload["object_type"],
+                payload["name"],
+                payload["data_uuid"],
+                tuple(sorted(cam_info.items())) if cam_info is not None else None,
+            )
+            mat_sig = tuple(payload["matrix_world"])
+            if not selective:
+                current_meta[obj_uuid] = meta_sig
+                current_matrices[obj_uuid] = mat_sig
+            if full_snapshot or self.known_scene_objects.get(obj_uuid) != meta_sig:
+                control.publish(payload)
+                published = True
+            elif self.scene_object_matrices.get(obj_uuid) != mat_sig:
+                control.publish(
+                    {
+                        "event": "OBJECT_TRANSFORM",
+                        "object_uuid": obj_uuid,
+                        "matrix_world": payload["matrix_world"],
+                    }
+                )
+                published = True
+            if selective:
+                self.known_scene_objects[obj_uuid] = meta_sig
+                self.scene_object_matrices[obj_uuid] = mat_sig
+        if selective:
+            return published
+        for stale_uuid in set(self.known_scene_objects) - set(current_meta):
+            if stale_uuid not in self.object_matrices:
+                control.publish({"event": "OBJECT_DELETE", "object_uuid": stale_uuid})
+                published = True
+        self.known_scene_objects = current_meta
+        self.scene_object_matrices = current_matrices
+        return published
+
+    def poll_modifiers(self, control, uuid_owners, scene, now: float) -> bool:
+        if now - self.last_modifiers_poll < 0.15:
+            return False
+        self.last_modifiers_poll = now
+        # Cheap structural fingerprint first; the expensive RNA reflection only runs for the
+        # objects whose fingerprint changed, or periodically to catch property edits that do
+        # not trigger the depsgraph.
+        changed_pointers = self.modifiers_quick_delta(scene)
+        if changed_pointers is None:
+            self.last_modifiers_deep_poll = now
+            return self.sync_modifiers(control, uuid_owners, scene, full_snapshot=False)
+        if changed_pointers:
+            self.last_modifiers_deep_poll = now
+            return self.sync_modifiers(
+                control, uuid_owners, scene, full_snapshot=False, dirty_pointers=changed_pointers
+            )
+        if now - self.last_modifiers_deep_poll >= MODIFIER_DEEP_POLL_INTERVAL:
+            self.last_modifiers_deep_poll = now
+            return self.sync_modifiers(control, uuid_owners, scene, full_snapshot=False)
+        return False
+
+    def detect_collection_size_changes(self, scene, last_scene_object_count: int) -> None:
+        if len(bpy.data.materials) != self.last_material_count:
+            self.dirty_materials_full = True
+        if len(bpy.data.lights) != self.last_light_count:
+            self.dirty_lights_full = True
+        if len(scene.objects) != last_scene_object_count:
+            self.dirty_scene_objects_full = True
+
+    def flush_materials(self, control, uuid_owners) -> bool:
+        if not (self.dirty_materials or self.dirty_materials_full):
+            return False
+        dirty_pointers = self.dirty_materials
+        full = self.dirty_materials_full
+        self.dirty_materials = set()
+        self.dirty_materials_full = False
+        if full:
+            return self.sync_materials(control, uuid_owners, full_snapshot=False)
+        return self.sync_materials(control, uuid_owners, dirty_pointers=dirty_pointers)
+
+    def flush_rest(self, control, uuid_owners, depsgraph, scene) -> tuple[bool, object]:
+        published = False
+        if self.dirty_lights or self.dirty_lights_full:
+            dirty_pointers = self.dirty_lights
+            full = self.dirty_lights_full
+            self.dirty_lights = set()
+            self.dirty_lights_full = False
+            depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
+            if full:
+                published = self.sync_lights(control, uuid_owners, depsgraph, scene, full_snapshot=False) or published
+            else:
+                published = (
+                    self.sync_lights(control, uuid_owners, depsgraph, scene, dirty_pointers=dirty_pointers)
+                    or published
+                )
+        if self.dirty_scene_objects or self.dirty_scene_objects_full:
+            dirty_pointers = self.dirty_scene_objects
+            full = self.dirty_scene_objects_full
+            self.dirty_scene_objects = set()
+            self.dirty_scene_objects_full = False
+            depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
+            if full:
+                published = (
+                    self.sync_non_mesh_objects(control, uuid_owners, depsgraph, scene, full_snapshot=False)
+                    or published
+                )
+            else:
+                published = (
+                    self.sync_non_mesh_objects(
+                        control, uuid_owners, depsgraph, scene, dirty_pointers=dirty_pointers
+                    )
+                    or published
+                )
+        if self.dirty_modifiers or self.dirty_modifiers_full:
+            dirty_pointers = self.dirty_modifiers
+            full = self.dirty_modifiers_full
+            self.dirty_modifiers = set()
+            self.dirty_modifiers_full = False
+            if full:
+                published = self.sync_modifiers(control, uuid_owners, scene, full_snapshot=False) or published
+            else:
+                published = (
+                    self.sync_modifiers(
+                        control, uuid_owners, scene, full_snapshot=False, dirty_pointers=dirty_pointers
+                    )
+                    or published
+                )
+        return published, depsgraph
+
+    def record_scene_object(self, obj, obj_uuid: str) -> None:
+        payload = collect_scene_object_update(obj)
+        cam_info = payload.get("camera")
+        self.known_scene_objects[obj_uuid] = (
+            payload["object_type"],
+            payload["name"],
+            payload["data_uuid"],
+            tuple(sorted(cam_info.items())) if cam_info is not None else None,
+        )
+        self.scene_object_matrices[obj_uuid] = tuple(payload["matrix_world"])

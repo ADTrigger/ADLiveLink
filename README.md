@@ -14,12 +14,21 @@
   - **材质与自定义属性**：`MATERIAL_UPDATE` / `MATERIAL_DELETE`（含 `base_color`、`metallic`、`roughness`、`use_nodes` 及材质上的用户自定义 `IDProperty` 字段 `custom_properties`，自动忽略 `_` 开头内部键），配合实例 `material_uuids` 槽位映射。
   - **灯光与世界**：`LIGHT_UPDATE` / `LIGHT_DELETE`（协议与 Python SDK 含 Point / Sun / Spot / Area 类型专属参数；C++ SDK `LightData` 当前解析通用字段 `color`、`energy`、`light_type`、`matrix_world`）与 `WORLD_UPDATE`（背景色、强度、环境贴图路径）。
   - **非网格物体**：`CURVE` / `SURFACE` / `FONT` / `META` 自动求值转网格同步；`CAMERA` / `EMPTY` / `ARMATURE` / `LATTICE` 等通过 `SCENE_OBJECT_UPDATE` 同步（Python SDK 的 `SceneObjectData.camera` 额外保留相机参数）。
-  - **视角与时间轴同步**：优先追踪活动 3D 视口（自由视角 / 相机视角 / 正交模式），无视口时回退场景相机；切帧时推送 `FRAME_CHANGE`。
+  - **视角、时间轴与场景元数据同步**：优先追踪活动 3D 视口（自由视角 / 相机视角 / 正交模式），无视口时回退场景相机；切帧时推送 `FRAME_CHANGE`（含 `frame_subframe`）；通过 `SCENE_UPDATE` 同步场景帧率（`fps` / `fps_base` / `effective_fps`）、帧范围与渲染片段时长（`frame_start` / `frame_end` / `frame_step` / `frame_count` / `duration_seconds` / 预览范围）、输出分辨率与像素宽高比、渲染引擎、活动相机 UUID、单位制、色彩管理与场景自定义属性。
+  - **物体修改器栈同步与回写**：通过 `OBJECT_MODIFIERS_UPDATE` 同步物体上挂载的修改器栈（顺序、类型、视口/渲染开关、RNA 反射属性、Datablock `$ref` 引用以及 Geometry Nodes 输入参数），并通过 `WRITE_MODIFIER` 支持新增、删除、调整顺序与批量参数回写。
 - **双向实时回写（Client → Blender）**：
   - **材质回写（`WRITE_MATERIAL_DATA`）**：修改 Blender 中指定 UUID 材质的 `name`、`base_color`、`metallic`、`roughness`、`use_nodes` 及自定义 `IDProperty`（将键设为 `null`/`None` 可删除该属性）；支持 `create_if_missing` 按需新建材质。
   - **网格顶点高速回写（`WRITE_MESH_VERTICES`）**：通过客户端共享内存将连续 `float32[V * 3]` 顶点坐标直接 `memmove` 写入 Blender 网格的 `position` 属性缓冲（不可用时回退 `foreach_set`），可选是否更新法线（`update_normals`，默认 `true`）；若网格处于编辑模式或顶点数不匹配将安全拒绝。
   - **自回声抑制与回执**：回写默认 `echo=false` 以避免触发重复推送；携带 `request_id` 时，Blender 端会定向向请求客户端返回 `WRITE_ACK`（含 `ok`、`command`、`uuid`、`request_id`、`error`）。
-- **全模式可选同步**：Blender 3D 视口侧边栏提供 `ADLiveLink` 面板，默认在对象模式下实时同步，可按需独立勾选 `编辑模式同步`、`雕刻模式同步`、`姿态模式同步`、`其他模式同步`。
+- **通用瞬态应用层消息通道（`APP_MESSAGE`）与插件总线**：
+  - 不修改任何 `bpy.data` 数据块、不入 Undo 栈、不递增 `SceneState.revision`；`READY.capabilities` 宣告 `["app_message", "subscriptions"]`。
+  - Blender 端通过 `ad_live_link.subscribe / unsubscribe / publish / on_client_event / get_connected_clients` 向同进程其他插件提供线程安全、异常隔离、主线程投递的 Pub/Sub 总线（支持精确频道与 `prefix.*` 单级通配）。
+  - C++20 与 Python SDK 提供 `send_app_message` / `set_on_app_message`（`on_app_message`），超过 256 KiB 自动切换共享内存传输。
+- **按客户端主题订阅（`SET_SUBSCRIPTIONS`）与按需懒提取**：
+  - 支持 `app_message`、`scene_meta`、`render_instances`、`render_geometry`、`viewport` 与 `all`（默认，100% 兼容老客户端）6 个主题。
+  - 传输层按每客户端订阅集精准过滤广播流量；Blender 侧按所有在线客户端的订阅并集门控 `depsgraph` 遍历、`to_mesh()` 提取与 60Hz 视口回调，仅连接轻量 `["app_message"]` 客户端时零几何提取与视口推送开销。
+  - Python SDK 支持 `LiveLinkClient(subscriptions=["app_message"], auto_request_snapshot=...)` 与 `set_subscriptions()`；C++20 SDK 支持 `set_subscriptions()` / `send_subscriptions()` / `set_auto_request_snapshot()`，断线重连后自动重放订阅。
+- **全模式实时同步**：插件在对象、编辑、雕刻、姿态及其他模式下默认同步全部场景数据，并保留增量提取与高频更新节流。
 - **多实例与一对多共享**：
   - 一份 Blender 插件可同时向多个外部应用广播数据，并独立管理各客户端的回写共享内存映射。
   - 同时打开多个 Blender 项目时，端口自动顺延，并通过 `%TEMP%\adev-live-link\sessions\<pid>.json` 实现自动发现、会话切换与故障转移。
@@ -61,7 +70,7 @@ ADLiveLink/
 1. 打开 Blender，进入 `编辑 -> 偏好设置 -> 插件 -> 从磁盘安装...`。
 2. 选择仓库中的 [addon/ad_live_link.zip](addon/ad_live_link.zip)。
 3. 勾选启用 `System: ADLiveLink`。
-4. 启用后可在 3D 视口右侧边栏（按 `N` 键）找到 **`ADLiveLink`** 标签页，查看当前监听端口，并按需勾选编辑 / 雕刻 / 姿态 / 其他模式同步。
+4. 启用后插件自动启动并同步所有模式下的场景数据，客户端通过会话自动发现连接。远程脚本执行选项位于插件偏好设置中，默认关闭。
 
 ### 2. 修改源码后重新打包
 

@@ -10,17 +10,20 @@ import socket
 import struct
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from uuid import uuid4
 
 import numpy as np
 
 from .sessions import discover_sessions
 from .types import (
+    AppMessage,
     InstanceData,
     LightData,
     MaterialData,
     MeshData,
+    ModifierData,
+    SceneInfo,
     SceneObjectData,
     SceneSnapshot,
     SessionInfo,
@@ -31,6 +34,80 @@ from .types import (
 
 SHARED_MEMORY_SIZE = 64 * 1024 * 1024
 WRITE_SHARED_MEMORY_SIZE = 32 * 1024 * 1024
+# Payloads at or above this size get their own block that is unlinked once Blender
+# acknowledges the write, so a ring wrap can never corrupt a large write-back.
+LARGE_WRITE_THRESHOLD = 256 * 1024
+WRITE_BLOB_RETAIN_TIMEOUT = 10.0
+
+TOPIC_APP_MESSAGE = "app_message"
+TOPIC_SCENE_META = "scene_meta"
+TOPIC_RENDER_INSTANCES = "render_instances"
+TOPIC_RENDER_GEOMETRY = "render_geometry"
+TOPIC_VIEWPORT = "viewport"
+TOPIC_ALL = "all"
+
+ALL_TOPICS: frozenset[str] = frozenset(
+    {
+        TOPIC_APP_MESSAGE,
+        TOPIC_SCENE_META,
+        TOPIC_RENDER_INSTANCES,
+        TOPIC_RENDER_GEOMETRY,
+        TOPIC_VIEWPORT,
+    }
+)
+
+SCENE_TOPICS: frozenset[str] = frozenset(
+    {
+        TOPIC_SCENE_META,
+        TOPIC_RENDER_INSTANCES,
+        TOPIC_RENDER_GEOMETRY,
+        TOPIC_VIEWPORT,
+    }
+)
+
+_EVENT_TOPIC: dict[str, str] = {
+    "APP_MESSAGE": TOPIC_APP_MESSAGE,
+    "SCENE_UPDATE": TOPIC_SCENE_META,
+    "FRAME_CHANGE": TOPIC_SCENE_META,
+    "WORLD_UPDATE": TOPIC_SCENE_META,
+    "WORLD_CLEARED": TOPIC_SCENE_META,
+    "SCENE_LOADED": TOPIC_SCENE_META,
+    "INSTANCE_UPDATE": TOPIC_RENDER_INSTANCES,
+    "OBJECT_TRANSFORM": TOPIC_RENDER_INSTANCES,
+    "OBJECT_MODIFIERS_UPDATE": TOPIC_RENDER_INSTANCES,
+    "OBJECT_DELETE": TOPIC_RENDER_INSTANCES,
+    "SCENE_OBJECT_UPDATE": TOPIC_RENDER_INSTANCES,
+    "MATERIAL_UPDATE": TOPIC_RENDER_INSTANCES,
+    "MATERIAL_DELETE": TOPIC_RENDER_INSTANCES,
+    "LIGHT_UPDATE": TOPIC_RENDER_INSTANCES,
+    "LIGHT_DELETE": TOPIC_RENDER_INSTANCES,
+    "MESH_UPDATE": TOPIC_RENDER_GEOMETRY,
+    "MESH_VERTICES_UPDATE": TOPIC_RENDER_GEOMETRY,
+    "MESH_DELETE": TOPIC_RENDER_GEOMETRY,
+    "VIEW_UPDATE": TOPIC_VIEWPORT,
+}
+
+
+def _normalize_topics(topics: Iterable[str]) -> frozenset[str]:
+    if isinstance(topics, (str, bytes)) or not isinstance(topics, Iterable):
+        raise ValueError("subscriptions must be an iterable of topic strings")
+    normalized: set[str] = set()
+    unknown: list[str] = []
+    for item in topics:
+        if not isinstance(item, str):
+            raise ValueError(f"topic name must be a string, got {type(item).__name__}")
+        if item == TOPIC_ALL:
+            normalized.update(ALL_TOPICS)
+        elif item in ALL_TOPICS:
+            normalized.add(item)
+        else:
+            unknown.append(item)
+    if unknown:
+        raise ValueError(
+            f"Unknown subscription topic(s): {', '.join(sorted(set(unknown)))}. "
+            f"Valid topics: {', '.join(sorted(ALL_TOPICS | {TOPIC_ALL}))}"
+        )
+    return frozenset(normalized)
 
 
 def _to_mat4(values) -> np.ndarray:
@@ -47,11 +124,31 @@ class LiveLinkClient:
         port: int | None = None,
         on_update: Callable[[int], None] | None = None,
         on_write_ack: Callable[[WriteAck], None] | None = None,
+        on_app_message: Callable[[AppMessage], None] | None = None,
+        subscriptions: Iterable[str] | None = None,
+        auto_request_snapshot: bool | None = None,
     ) -> None:
         self._pinned_host = host
         self._pinned_port = port
         self._on_update = on_update
         self._on_write_ack = on_write_ack
+        self._on_app_message = on_app_message
+        if subscriptions is not None:
+            topic_set = _normalize_topics(subscriptions)
+            self._subscribed_topic_set: frozenset[str] | None = topic_set
+            self._subscriptions: list[str] | None = sorted(topic_set)
+        else:
+            self._subscribed_topic_set = None
+            self._subscriptions = None
+        self._auto_request_snapshot_override: bool | None = (
+            bool(auto_request_snapshot) if auto_request_snapshot is not None else None
+        )
+        if self._auto_request_snapshot_override is not None:
+            self._auto_request_snapshot = self._auto_request_snapshot_override
+        elif self._subscribed_topic_set is None:
+            self._auto_request_snapshot = True
+        else:
+            self._auto_request_snapshot = bool(self._subscribed_topic_set & SCENE_TOPICS)
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._ack_cond = threading.Condition()
@@ -60,12 +157,17 @@ class LiveLinkClient:
         self._write_shm: shared_memory.SharedMemory | None = None
         self._write_shm_size = 0
         self._write_shm_offset = 0
+        self._write_blobs_lock = threading.Lock()
+        self._write_blobs: dict[str, tuple[shared_memory.SharedMemory, float]] = {}
         self._update_event = threading.Event()
+        self._ready_event = threading.Event()
         self._running = False
         self._connected = False
         self._thread: threading.Thread | None = None
         self._shm: mmap.mmap | None = None
         self._shm_name = ""
+        self._shm_size = 0
+        self._mailbox_maps: dict[str, tuple[mmap.mmap, int]] = {}
         self._last_torn_recovery = 0.0
         self._active_session: SessionInfo | None = None
         self._switch_delta = 0
@@ -90,6 +192,15 @@ class LiveLinkClient:
             return self._scene.revision
 
     @property
+    def capabilities(self) -> frozenset[str]:
+        with self._lock:
+            return self._scene.capabilities
+
+    def has_capability(self, capability: str) -> bool:
+        with self._lock:
+            return capability in self._scene.capabilities
+
+    @property
     def active_session(self) -> SessionInfo | None:
         with self._lock:
             return self._active_session
@@ -109,6 +220,7 @@ class LiveLinkClient:
             self._thread.join(timeout=2.0)
             self._thread = None
         self._close_shm()
+        self._close_mailboxes()
         self._close_write_shm()
         self._connected = False
 
@@ -123,6 +235,37 @@ class LiveLinkClient:
     def switch_to(self, index: int) -> None:
         with self._lock:
             self._switch_index = int(index)
+
+    @property
+    def subscriptions(self) -> list[str] | None:
+        with self._lock:
+            return list(self._subscriptions) if self._subscriptions is not None else None
+
+    def set_subscriptions(
+        self,
+        topics: Iterable[str],
+        *,
+        request_id: str | None = None,
+    ) -> bool:
+        """Configure subscribed topics and send SET_SUBSCRIPTIONS if connected.
+
+        The configured topic list is also replayed automatically on reconnect (READY).
+        """
+        topic_set = _normalize_topics(topics)
+        sorted_topics = sorted(topic_set)
+        with self._lock:
+            self._subscribed_topic_set = topic_set
+            self._subscriptions = sorted_topics
+            if self._auto_request_snapshot_override is None:
+                self._auto_request_snapshot = bool(topic_set & SCENE_TOPICS)
+        cmd: dict[str, Any] = {"event": "SET_SUBSCRIPTIONS", "topics": sorted_topics}
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def wait_for_ready(self, timeout: float = 5.0) -> bool:
+        """Block until the client has connected and completed the READY handshake."""
+        return self._ready_event.wait(timeout=timeout)
 
     def request_snapshot(self) -> None:
         self._snapshot_requested = True
@@ -151,6 +294,10 @@ class LiveLinkClient:
         return self._write_shm
 
     def _close_write_shm(self) -> None:
+        with self._write_blobs_lock:
+            rids = list(self._write_blobs)
+        for rid in rids:
+            self._release_write_blob(rid)
         if self._write_shm is not None:
             try:
                 self._write_shm.close()
@@ -211,6 +358,29 @@ class LiveLinkClient:
                 return None
             return self._acks.pop(request_id)
 
+    def send_app_message(
+        self,
+        channel: str,
+        payload: Any,
+        *,
+        request_id: str | None = None,
+    ) -> bool:
+        """Send a transient APP_MESSAGE to peer Blender add-ons (never modifies bpy.data or Undo).
+
+        Payloads at or above LARGE_WRITE_THRESHOLD (256 KiB) are automatically staged in shared memory.
+        """
+        if not channel:
+            raise ValueError("channel must be a non-empty string")
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        cmd: dict[str, Any] = {"event": "APP_MESSAGE", "channel": str(channel)}
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        if len(raw) >= LARGE_WRITE_THRESHOLD:
+            self._stage_payload(cmd, raw)
+            return self._send_staged(cmd)
+        cmd["payload"] = payload
+        return self._send_command(cmd)
+
     def write_text_block(
         self,
         name: str,
@@ -251,11 +421,11 @@ class LiveLinkClient:
                                "uuid": uuid, "key": key, "size": len(raw)}
         if target_name is not None:
             cmd["target_name"] = target_name
-        if raw:
-            cmd["shared_memory"] = self._stage_write_bytes(raw)
         if request_id is not None:
             cmd["request_id"] = str(request_id)
-        return self._send_command(cmd)
+        if raw:
+            self._stage_payload(cmd, raw)
+        return self._send_staged(cmd)
 
     def delete_binary_blob(self, target_type: str, uuid: str, key: str, *, request_id: str | None = None) -> bool:
         cmd: dict[str, Any] = {"event": "WRITE_BINARY_BLOB", "target_type": target_type,
@@ -314,17 +484,17 @@ class LiveLinkClient:
         payload: bytes | None = None,
         request_id: str | None = None,
     ) -> bool:
-        """Run a script on Blender's main thread (needs 'Allow remote script execution' enabled in Blender).
+        """Run a script on Blender's main thread (enable it in ADLiveLink add-on preferences).
 
         The script sees bpy, args, scene, payload (bytes|None) and may assign `result` (JSON-able).
         """
 
         cmd: dict[str, Any] = {"event": "EXEC_PYTHON", "code": code, "args": args}
-        if payload:
-            cmd["shared_memory"] = self._stage_write_bytes(bytes(payload))
         if request_id is not None:
             cmd["request_id"] = str(request_id)
-        return self._send_command(cmd)
+        if payload:
+            self._stage_payload(cmd, bytes(payload))
+        return self._send_staged(cmd)
 
     def write_mesh_vertices(
         self,
@@ -352,27 +522,72 @@ class LiveLinkClient:
             "update_normals": bool(update_normals),
             "echo": bool(echo),
         }
-        if size > 0:
-            with self._send_lock:
-                shm = self._ensure_write_shm(size)
-                aligned = (size + 15) & ~15
-                if self._write_shm_offset + aligned > self._write_shm_size:
-                    self._write_shm_offset = 0
-                offset = self._write_shm_offset
-                self._write_shm_offset = offset + aligned
-                shm.buf[offset:offset + size] = raw
-                cmd["shared_memory"] = {
-                    "name": shm.name,
-                    "offset": offset,
-                    "size": size,
-                    "total_size": self._write_shm_size,
-                }
         if request_id is not None:
             cmd["request_id"] = str(request_id)
-        return self._send_command(cmd)
+        if size > 0:
+            self._stage_payload(cmd, raw)
+        return self._send_staged(cmd)
 
-    def _stage_write_bytes(self, raw: bytes) -> dict[str, Any]:
+    @staticmethod
+    def _close_blob(blob: shared_memory.SharedMemory) -> None:
+        try:
+            blob.close()
+        except OSError:
+            pass
+        try:
+            blob.unlink()
+        except (FileNotFoundError, OSError):
+            pass
+
+    def _release_write_blob(self, request_id) -> None:
+        """Unlink a one-off write-back block once Blender acknowledged (or abandoned) it."""
+
+        if not request_id:
+            return
+        with self._write_blobs_lock:
+            entry = self._write_blobs.pop(str(request_id), None)
+        if entry is not None:
+            self._close_blob(entry[0])
+
+    def _reap_write_blobs(self) -> None:
+        now = time.monotonic()
+        expired: list[shared_memory.SharedMemory] = []
+        with self._write_blobs_lock:
+            for rid, (blob, deadline) in list(self._write_blobs.items()):
+                if deadline <= now:
+                    self._write_blobs.pop(rid, None)
+                    expired.append(blob)
+        for blob in expired:
+            self._close_blob(blob)
+
+    def _stage_payload(self, command: dict[str, Any], raw: bytes) -> None:
+        """Attach a shared-memory descriptor to a write-back command.
+
+        Large payloads get a dedicated block that lives until ``WRITE_ACK`` arrives, so a
+        ring wrap or a reallocation can never overwrite them. Small payloads keep using
+        the ring; the add-on copies those out as soon as the command is deferred.
+        """
+
+        request_id = str(command.get("request_id") or uuid4().hex)
+        command["request_id"] = request_id
         size = len(raw)
+        if size >= LARGE_WRITE_THRESHOLD:
+            self._reap_write_blobs()
+            blob_name = f"ad-live-link-in-{os.getpid()}-b-{uuid4().hex}"
+            blob = shared_memory.SharedMemory(name=blob_name, create=True, size=size)
+            blob.buf[:size] = raw
+            with self._write_blobs_lock:
+                prev = self._write_blobs.pop(request_id, None)
+                self._write_blobs[request_id] = (blob, time.monotonic() + WRITE_BLOB_RETAIN_TIMEOUT)
+            if prev is not None:
+                self._close_blob(prev[0])
+            command["shared_memory"] = {
+                "name": blob.name,
+                "offset": 0,
+                "size": size,
+                "total_size": size,
+            }
+            return
         with self._send_lock:
             shm = self._ensure_write_shm(size)
             aligned = (size + 15) & ~15
@@ -381,12 +596,19 @@ class LiveLinkClient:
             offset = self._write_shm_offset
             self._write_shm_offset = offset + aligned
             shm.buf[offset:offset + size] = raw
-            return {
+            command["shared_memory"] = {
                 "name": shm.name,
                 "offset": offset,
                 "size": size,
                 "total_size": self._write_shm_size,
             }
+
+    def _send_staged(self, command: dict[str, Any]) -> bool:
+        if self._send_command(command):
+            return True
+        # No connection: drop the one-off block instead of leaking it until the timeout.
+        self._release_write_blob(command.get("request_id"))
+        return False
 
     @staticmethod
     def _flatten_mat4(matrix_world) -> list[float]:
@@ -446,8 +668,6 @@ class LiveLinkClient:
         }
         if name is not None:
             cmd["name"] = name
-        if payload:
-            cmd["shared_memory"] = self._stage_write_bytes(payload)
         if custom_properties is not None:
             cmd["custom_properties"] = custom_properties
         if create_if_missing:
@@ -464,7 +684,9 @@ class LiveLinkClient:
             cmd["echo"] = True
         if request_id is not None:
             cmd["request_id"] = str(request_id)
-        return self._send_command(cmd)
+        if payload:
+            self._stage_payload(cmd, payload)
+        return self._send_staged(cmd)
 
     def write_object_transform(
         self,
@@ -716,6 +938,160 @@ class LiveLinkClient:
             cmd["request_id"] = str(request_id)
         return self._send_command(cmd)
 
+    def write_modifier(
+        self,
+        object_uuid: str,
+        action: str = "UPDATE",
+        *,
+        name: str | None = None,
+        new_name: str | None = None,
+        modifier_type: str | None = None,
+        index: int | None = None,
+        from_index: int | None = None,
+        to_index: int | None = None,
+        show_viewport: bool | None = None,
+        show_render: bool | None = None,
+        show_in_editmode: bool | None = None,
+        show_on_cage: bool | None = None,
+        is_active: bool | None = None,
+        properties: dict[str, Any] | None = None,
+        node_inputs: dict[str, Any] | list[dict[str, Any]] | None = None,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        cmd: dict[str, Any] = {
+            "event": "WRITE_MODIFIER",
+            "object_uuid": object_uuid,
+            "action": action.upper(),
+        }
+        if name is not None:
+            cmd["name"] = name
+        if new_name is not None:
+            cmd["new_name"] = new_name
+        if modifier_type is not None:
+            cmd["modifier_type"] = modifier_type
+        if index is not None:
+            cmd["index"] = int(index)
+        if from_index is not None:
+            cmd["from_index"] = int(from_index)
+        if to_index is not None:
+            cmd["to_index"] = int(to_index)
+        if show_viewport is not None:
+            cmd["show_viewport"] = bool(show_viewport)
+        if show_render is not None:
+            cmd["show_render"] = bool(show_render)
+        if show_in_editmode is not None:
+            cmd["show_in_editmode"] = bool(show_in_editmode)
+        if show_on_cage is not None:
+            cmd["show_on_cage"] = bool(show_on_cage)
+        if is_active is not None:
+            cmd["is_active"] = bool(is_active)
+        if properties is not None:
+            cmd["properties"] = properties
+        if node_inputs is not None:
+            cmd["node_inputs"] = node_inputs
+        if echo:
+            cmd["echo"] = True
+        if request_id is not None:
+            cmd["request_id"] = str(request_id)
+        return self._send_command(cmd)
+
+    def add_modifier(
+        self,
+        object_uuid: str,
+        modifier_type: str,
+        *,
+        name: str | None = None,
+        index: int | None = None,
+        properties: dict[str, Any] | None = None,
+        node_inputs: dict[str, Any] | list[dict[str, Any]] | None = None,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        return self.write_modifier(
+            object_uuid,
+            "ADD",
+            name=name,
+            modifier_type=modifier_type,
+            index=index,
+            properties=properties,
+            node_inputs=node_inputs,
+            echo=echo,
+            request_id=request_id,
+        )
+
+    def update_modifier(
+        self,
+        object_uuid: str,
+        name: str | None = None,
+        *,
+        index: int | None = None,
+        new_name: str | None = None,
+        show_viewport: bool | None = None,
+        show_render: bool | None = None,
+        show_in_editmode: bool | None = None,
+        show_on_cage: bool | None = None,
+        is_active: bool | None = None,
+        properties: dict[str, Any] | None = None,
+        node_inputs: dict[str, Any] | list[dict[str, Any]] | None = None,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        return self.write_modifier(
+            object_uuid,
+            "UPDATE",
+            name=name,
+            index=index,
+            new_name=new_name,
+            show_viewport=show_viewport,
+            show_render=show_render,
+            show_in_editmode=show_in_editmode,
+            show_on_cage=show_on_cage,
+            is_active=is_active,
+            properties=properties,
+            node_inputs=node_inputs,
+            echo=echo,
+            request_id=request_id,
+        )
+
+    def remove_modifier(
+        self,
+        object_uuid: str,
+        name: str | None = None,
+        *,
+        index: int | None = None,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        return self.write_modifier(
+            object_uuid,
+            "REMOVE",
+            name=name,
+            index=index,
+            echo=echo,
+            request_id=request_id,
+        )
+
+    def move_modifier(
+        self,
+        object_uuid: str,
+        to_index: int,
+        *,
+        name: str | None = None,
+        from_index: int | None = None,
+        echo: bool = False,
+        request_id: str | None = None,
+    ) -> bool:
+        return self.write_modifier(
+            object_uuid,
+            "MOVE",
+            name=name,
+            from_index=from_index,
+            to_index=to_index,
+            echo=echo,
+            request_id=request_id,
+        )
+
     def wait_for_snapshot(self, timeout: float = 5.0) -> bool:
         """Block until at least one scene update arrives after connection."""
 
@@ -740,19 +1116,24 @@ class LiveLinkClient:
                 materials=dict(s.materials),
                 lights=dict(s.lights),
                 scene_objects=dict(s.scene_objects),
+                modifiers={k: list(v) for k, v in s.modifiers.items()},
                 world=s.world,
                 view=s.view,
+                scene_info=s.scene_info,
                 frame=s.frame,
                 protocol_version=s.protocol_version,
                 revision=s.revision,
             )
 
-    def _open_shm(self, name: str) -> None:
-        if not name or (self._shm is not None and self._shm_name == name):
+    def _open_shm(self, name: str, size: int = SHARED_MEMORY_SIZE) -> None:
+        size = int(size) if size and int(size) > 0 else SHARED_MEMORY_SIZE
+        if not name or (self._shm is not None and self._shm_name == name and self._shm_size == size):
             return
         self._close_shm()
-        self._shm = mmap.mmap(-1, SHARED_MEMORY_SIZE, tagname=name, access=mmap.ACCESS_READ)
+        self._close_mailboxes()
+        self._shm = mmap.mmap(-1, size, tagname=name, access=mmap.ACCESS_READ)
         self._shm_name = name
+        self._shm_size = size
 
     def _close_shm(self) -> None:
         if self._shm is not None:
@@ -762,29 +1143,113 @@ class LiveLinkClient:
                 pass
             self._shm = None
             self._shm_name = ""
+            self._shm_size = 0
 
     def _notify(self, rev: int) -> None:
         self._update_event.set()
         if self._on_update is not None:
             self._on_update(rev)
 
+    def _request_slice_recovery(self) -> None:
+        """Ask for a fresh snapshot when a payload slice could not be read intact."""
+
+        now = time.monotonic()
+        if now - self._last_torn_recovery >= 0.5:
+            self._last_torn_recovery = now
+            self.request_snapshot()
+
+    def _mailbox_view(self, name: str, total_size: int) -> mmap.mmap | None:
+        """Map (and cache) a per-mesh mailbox block; mappings are reused across updates."""
+
+        entry = self._mailbox_maps.get(name)
+        if entry is not None and entry[1] >= total_size:
+            return entry[0]
+        if entry is not None:
+            try:
+                entry[0].close()
+            except OSError:
+                pass
+            self._mailbox_maps.pop(name, None)
+        try:
+            view = mmap.mmap(-1, total_size, tagname=name, access=mmap.ACCESS_READ)
+        except OSError:
+            return None
+        self._mailbox_maps[name] = (view, total_size)
+        while len(self._mailbox_maps) > 128:
+            oldest_name = next(iter(self._mailbox_maps))
+            oldest, _size = self._mailbox_maps.pop(oldest_name)
+            try:
+                oldest.close()
+            except OSError:
+                pass
+        return view
+
+    def _close_mailboxes(self) -> None:
+        for view, _size in self._mailbox_maps.values():
+            try:
+                view.close()
+            except OSError:
+                pass
+        self._mailbox_maps.clear()
+
+    def _read_mailbox_slice(self, shm_info: dict, size: int) -> bytes | None:
+        """Read one revision of a per-mesh mailbox block through its seqlock.
+
+        The block is reused for every update of that mesh, so the slice is only accepted
+        when the sequence is unchanged before and after copying. A slice superseded by a
+        newer write is skipped silently: the newer revision's message follows on the
+        control channel.
+        """
+
+        name = str(shm_info.get("name") or "")
+        offset = int(shm_info.get("offset", 0))
+        total_size = max(int(shm_info.get("total_size", 0)), offset + size)
+        view = self._mailbox_view(name, total_size)
+        if view is None:
+            self._request_slice_recovery()
+            return None
+        revision = int(shm_info.get("revision", 0) or 0)
+        for _attempt in range(16):
+            try:
+                seq, payload_size = struct.unpack_from("<QQ", view, 0)
+            except (struct.error, ValueError):
+                return None
+            payload_size = int(payload_size)
+            if seq & 1:
+                time.sleep(0.001)
+                continue
+            if seq > revision or (revision and seq < revision):
+                return None  # superseded or not the revision described by this message
+            if payload_size > len(view) - offset:
+                return None
+            data = bytes(memoryview(view)[offset:offset + payload_size])
+            seq_after = struct.unpack_from("<Q", view, 0)[0]
+            if seq_after == seq:
+                return data
+            time.sleep(0.001)
+        return None
+
     def _read_shm_slice(self, shm_info: dict, size: int) -> bytes | None:
-        """Read payload bytes from either a dedicated blob SHM or the main ring buffer with tear detection."""
+        """Read payload bytes from a per-mesh mailbox, a one-off block, or the main ring."""
 
         offset = int(shm_info["offset"])
         blob_name = str(shm_info.get("name") or "")
         if blob_name and blob_name != self._shm_name:
+            if shm_info.get("mailbox"):
+                return self._read_mailbox_slice(shm_info, size)
             total_size = max(int(shm_info.get("total_size", 0)), offset + size)
             try:
                 blob = mmap.mmap(-1, total_size, tagname=blob_name, access=mmap.ACCESS_READ)
             except OSError:
+                # The sender already reclaimed the block (retain window/cap exceeded).
+                self._request_slice_recovery()
                 return None
             try:
                 return bytes(memoryview(blob)[offset:offset + size])
             finally:
                 blob.close()
 
-        if self._shm is None or offset + size > SHARED_MEMORY_SIZE:
+        if self._shm is None or offset + size > (self._shm_size or SHARED_MEMORY_SIZE):
             return None
         data = bytes(memoryview(self._shm)[offset:offset + size])
         msg_gen = shm_info.get("generation")
@@ -797,23 +1262,22 @@ class LiveLinkClient:
                 cur_gen == ((msg_gen_u32 + 1) & 0xFFFFFFFF) and cur_end <= offset
             )
             if not safe:
-                now = time.monotonic()
-                if now - self._last_torn_recovery >= 0.5:
-                    self._last_torn_recovery = now
-                    self.request_snapshot()
+                self._request_slice_recovery()
                 return None
         return data
 
-    def _apply_mesh_update(self, msg: dict) -> None:
+    def _apply_mesh_update(self, msg: dict) -> int:
         shm_info = msg.get("shared_memory")
         mesh_info = msg.get("mesh")
         mesh_uuid = msg.get("mesh_uuid")
         if not mesh_uuid or not shm_info or not mesh_info:
-            return
-        size = int(shm_info["size"])
+            return 0
+        size = int(shm_info.get("size", 0))
+        if size < 0:
+            return 0
         raw_bytes = self._read_shm_slice(shm_info, size)
         if raw_bytes is None:
-            return
+            return 0
         raw = memoryview(raw_bytes)
 
         vc = int(mesh_info.get("vertex_count", 0))
@@ -829,18 +1293,45 @@ class LiveLinkClient:
         uv_b = int(mesh_info.get("uvs_bytes", 0))
         tl_b = int(mesh_info.get("triangle_loops_bytes", 0))
 
+        if min(vc, ic, tc, lc, co_b, no_b, id_b, mi_b, uv_b, tl_b) < 0:
+            return 0
+        total_needed = co_b + no_b + id_b + mi_b + uv_b + tl_b
+        if total_needed > len(raw):
+            return 0
+        if vc and co_b < vc * 12:
+            return 0
+        if tc and id_b < tc * 12:
+            return 0
+        if tc and mi_b and mi_b < tc * 4:
+            return 0
+        if has_uv and lc and uv_b and uv_b < lc * 8:
+            return 0
+        if has_uv and tc and tl_b and tl_b < tc * 12:
+            return 0
+
+        # Normals are per-vertex (V*3) unless the sender marks them as per-corner
+        # (index_count*3) to preserve split normals; fall back to a length check
+        # for older senders that do not set the flag.
+        per_corner_normals = bool(
+            mesh_info.get("per_corner_normals", bool(ic) and ic != vc and no_b >= ic * 12)
+        )
+        normal_rows = ic if per_corner_normals else vc
+
         pos = 0
-        positions = np.frombuffer(raw[pos:pos + co_b], dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
+        positions = np.frombuffer(raw[pos:pos + vc * 12], dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
         pos += co_b
-        normals = np.frombuffer(raw[pos:pos + no_b], dtype=np.float32).copy().reshape(vc, 3) if (vc and no_b) else np.empty((0, 3), dtype=np.float32)
+        if normal_rows and no_b >= normal_rows * 12:
+            normals = np.frombuffer(raw[pos:pos + normal_rows * 12], dtype=np.float32).copy().reshape(normal_rows, 3)
+        else:
+            normals = np.empty((0, 3), dtype=np.float32)
         pos += no_b
-        indices = np.frombuffer(raw[pos:pos + id_b], dtype=np.uint32).copy().reshape(tc, 3) if tc else np.empty((0, 3), dtype=np.uint32)
+        indices = np.frombuffer(raw[pos:pos + tc * 12], dtype=np.uint32).copy().reshape(tc, 3) if tc else np.empty((0, 3), dtype=np.uint32)
         pos += id_b
-        mat_indices = np.frombuffer(raw[pos:pos + mi_b], dtype=np.int32).copy() if (tc and mi_b) else np.empty((0,), dtype=np.int32)
+        mat_indices = np.frombuffer(raw[pos:pos + tc * 4], dtype=np.int32).copy() if (tc and mi_b) else np.empty((0,), dtype=np.int32)
         pos += mi_b
-        uvs = np.frombuffer(raw[pos:pos + uv_b], dtype=np.float32).copy().reshape(lc, 2) if (has_uv and lc and uv_b) else None
+        uvs = np.frombuffer(raw[pos:pos + lc * 8], dtype=np.float32).copy().reshape(lc, 2) if (has_uv and lc and uv_b) else None
         pos += uv_b
-        tri_loops = np.frombuffer(raw[pos:pos + tl_b], dtype=np.uint32).copy().reshape(tc, 3) if (has_uv and tc and tl_b) else None
+        tri_loops = np.frombuffer(raw[pos:pos + tc * 12], dtype=np.uint32).copy().reshape(tc, 3) if (has_uv and tc and tl_b) else None
 
         with self._lock:
             prev = self._scene.meshes.get(mesh_uuid)
@@ -855,54 +1346,70 @@ class LiveLinkClient:
                 uvs=uvs,
                 triangle_loops=tri_loops,
                 has_uv=has_uv,
+                per_corner_normals=per_corner_normals,
                 vertex_revision=vrev,
                 topology_revision=trev,
             )
             self._scene.revision += 1
             rev = self._scene.revision
-        self._notify(rev)
+        return rev
 
-    def _apply_mesh_vertices_update(self, msg: dict) -> None:
+    def _apply_mesh_vertices_update(self, msg: dict) -> int:
         shm_info = msg.get("shared_memory")
         mesh_uuid = msg.get("mesh_uuid")
         if not mesh_uuid or not shm_info:
-            return
+            return 0
         vc = int(msg.get("vertex_count", 0))
         co_b = int(msg.get("coordinates_bytes", 0))
+        if vc < 0 or co_b < 0 or (vc and co_b < vc * 12):
+            return 0
         raw_bytes = self._read_shm_slice(shm_info, co_b)
-        if raw_bytes is None:
-            return
-        positions = np.frombuffer(raw_bytes, dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
+        if raw_bytes is None or (vc and len(raw_bytes) < vc * 12):
+            return 0
+        positions = np.frombuffer(raw_bytes[:vc * 12], dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
 
         with self._lock:
             mesh = self._scene.meshes.get(mesh_uuid)
             if mesh is None:
-                return
+                return 0
             mesh.positions = positions
             mesh.vertex_revision += 1
             self._scene.revision += 1
             rev = self._scene.revision
-        self._notify(rev)
+        return rev
 
-    def _apply_message(self, msg: dict, sock: socket.socket) -> None:
+    def _apply_message(self, msg: dict, sock: socket.socket) -> int:
         event = msg.get("event")
         if event == "READY":
             shm_name = msg.get("shared_memory", "")
             if shm_name:
-                self._open_shm(shm_name)
+                self._open_shm(shm_name, int(msg.get("shared_memory_size") or SHARED_MEMORY_SIZE))
+            raw_caps = msg.get("capabilities")
+            caps = frozenset(c for c in raw_caps if isinstance(c, str)) if isinstance(raw_caps, list) else frozenset()
             with self._lock:
                 self._scene.protocol_version = int(msg.get("protocol_version", 2))
-            sock.sendall(b'{"event":"REQUEST_SNAPSHOT"}\n')
-            return
+                self._scene.capabilities = caps
+                subs = list(self._subscriptions) if self._subscriptions is not None else None
+                auto_snap = self._auto_request_snapshot
+            if subs is not None and "subscriptions" in caps:
+                self._send_command({"event": "SET_SUBSCRIPTIONS", "topics": subs})
+            if auto_snap:
+                self._send_command({"event": "REQUEST_SNAPSHOT"})
+            self._ready_event.set()
+            return 0
+        if event in _EVENT_TOPIC:
+            topic_set = self._subscribed_topic_set
+            if topic_set is not None and _EVENT_TOPIC[event] not in topic_set:
+                return 0
         if event == "SCENE_LOADED":
             with self._lock:
                 self._scene = SceneSnapshot(
                     protocol_version=self._scene.protocol_version,
+                    capabilities=self._scene.capabilities,
                     revision=self._scene.revision + 1,
                 )
                 rev = self._scene.revision
-            self._notify(rev)
-            return
+            return rev
         if event == "WRITE_ACK":
             ack = WriteAck(
                 command=str(msg.get("command", "")),
@@ -914,6 +1421,7 @@ class LiveLinkClient:
                 stdout=str(msg.get("stdout", "")),
             )
             if ack.request_id:
+                self._release_write_blob(ack.request_id)
                 with self._ack_cond:
                     self._acks[ack.request_id] = ack
                     while len(self._acks) > 1024:
@@ -921,13 +1429,35 @@ class LiveLinkClient:
                     self._ack_cond.notify_all()
             if self._on_write_ack is not None:
                 self._on_write_ack(ack)
-            return
+            return 0
+        if event == "APP_MESSAGE":
+            channel = str(msg.get("channel", ""))
+            rid = msg.get("request_id")
+            shm_info = msg.get("shared_memory")
+            if isinstance(shm_info, dict):
+                size = int(shm_info.get("size", 0))
+                raw_bytes = self._read_shm_slice(shm_info, size)
+                if raw_bytes is None:
+                    return 0
+                try:
+                    payload = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else None
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return 0
+            else:
+                payload = msg.get("payload")
+            if self._on_app_message is not None:
+                self._on_app_message(
+                    AppMessage(
+                        channel=channel,
+                        payload=payload,
+                        request_id=str(rid) if rid is not None else None,
+                    )
+                )
+            return 0
         if event == "MESH_UPDATE":
-            self._apply_mesh_update(msg)
-            return
+            return self._apply_mesh_update(msg)
         if event == "MESH_VERTICES_UPDATE":
-            self._apply_mesh_vertices_update(msg)
-            return
+            return self._apply_mesh_vertices_update(msg)
 
         rev = 0
         with self._lock:
@@ -974,6 +1504,33 @@ class LiveLinkClient:
                 oid = msg["object_uuid"]
                 self._scene.instances.pop(oid, None)
                 self._scene.scene_objects.pop(oid, None)
+                self._scene.modifiers.pop(oid, None)
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "OBJECT_MODIFIERS_UPDATE":
+                oid = msg["object_uuid"]
+                raw_mods = msg.get("modifiers") or []
+                parsed_mods = [
+                    ModifierData(
+                        index=int(m.get("index", idx)),
+                        name=str(m.get("name", "")),
+                        type=str(m.get("type", "")),
+                        show_viewport=bool(m.get("show_viewport", True)),
+                        show_render=bool(m.get("show_render", True)),
+                        show_in_editmode=bool(m.get("show_in_editmode", True)),
+                        show_on_cage=bool(m.get("show_on_cage", False)),
+                        is_active=bool(m.get("is_active", False)),
+                        node_group_uuid=m.get("node_group_uuid"),
+                        node_group_name=m.get("node_group_name"),
+                        properties=dict(m.get("properties") or {}),
+                        node_inputs=list(m.get("node_inputs") or []),
+                    )
+                    for idx, m in enumerate(raw_mods)
+                ]
+                if parsed_mods:
+                    self._scene.modifiers[oid] = parsed_mods
+                else:
+                    self._scene.modifiers.pop(oid, None)
                 self._scene.revision += 1
                 rev = self._scene.revision
             elif event == "MESH_DELETE":
@@ -1030,6 +1587,10 @@ class LiveLinkClient:
                 )
                 self._scene.revision += 1
                 rev = self._scene.revision
+            elif event == "WORLD_CLEARED":
+                self._scene.world = None
+                self._scene.revision += 1
+                rev = self._scene.revision
             elif event == "SCENE_OBJECT_UPDATE":
                 oid = msg["object_uuid"]
                 self._scene.scene_objects[oid] = SceneObjectData(
@@ -1042,12 +1603,60 @@ class LiveLinkClient:
                 )
                 self._scene.revision += 1
                 rev = self._scene.revision
-            elif event == "FRAME_CHANGE":
-                self._scene.frame = int(msg.get("frame", 0))
+            elif event == "SCENE_UPDATE":
+                fps = int(msg.get("fps", 24))
+                fps_base = float(msg.get("fps_base", 1.0))
+                effective_fps = float(msg.get("effective_fps", (fps / fps_base) if fps_base > 0.0 else float(fps)))
+                frame_current = int(msg.get("frame_current", self._scene.frame))
+                frame_start = int(msg.get("frame_start", 1))
+                frame_end = int(msg.get("frame_end", 250))
+                frame_step = max(1, int(msg.get("frame_step", 1)))
+                default_frame_count = ((frame_end - frame_start) // frame_step + 1) if frame_end >= frame_start else 0
+                span_frames = max(0, frame_end - frame_start + 1)
+                default_duration = (float(span_frames) / effective_fps) if effective_fps > 0.0 else 0.0
+                self._scene.scene_info = SceneInfo(
+                    scene_uuid=str(msg.get("scene_uuid", "")),
+                    name=str(msg.get("name", "")),
+                    fps=fps,
+                    fps_base=fps_base,
+                    effective_fps=effective_fps,
+                    frame_current=frame_current,
+                    frame_subframe=float(msg.get("frame_subframe", 0.0)),
+                    frame_start=frame_start,
+                    frame_end=frame_end,
+                    frame_step=frame_step,
+                    frame_count=int(msg.get("frame_count", default_frame_count)),
+                    duration_seconds=float(msg.get("duration_seconds", default_duration)),
+                    use_preview_range=bool(msg.get("use_preview_range", False)),
+                    frame_preview_start=int(msg.get("frame_preview_start", frame_start)),
+                    frame_preview_end=int(msg.get("frame_preview_end", frame_end)),
+                    resolution_x=int(msg.get("resolution_x", 1920)),
+                    resolution_y=int(msg.get("resolution_y", 1080)),
+                    resolution_percentage=int(msg.get("resolution_percentage", 100)),
+                    pixel_aspect_x=float(msg.get("pixel_aspect_x", 1.0)),
+                    pixel_aspect_y=float(msg.get("pixel_aspect_y", 1.0)),
+                    render_engine=str(msg.get("render_engine", "")),
+                    active_camera_uuid=msg.get("active_camera_uuid"),
+                    unit_system=str(msg.get("unit_system", "METRIC")),
+                    unit_scale_length=float(msg.get("unit_scale_length", 1.0)),
+                    view_transform=str(msg.get("view_transform", "")),
+                    look=str(msg.get("look", "")),
+                    exposure=float(msg.get("exposure", 0.0)),
+                    gamma=float(msg.get("gamma", 1.0)),
+                    custom_properties=dict(msg.get("custom_properties") or {}),
+                )
+                self._scene.frame = frame_current
                 self._scene.revision += 1
                 rev = self._scene.revision
-        if rev:
-            self._notify(rev)
+            elif event == "FRAME_CHANGE":
+                frame = int(msg.get("frame", 0))
+                self._scene.frame = frame
+                self._scene.scene_info.frame_current = frame
+                if "frame_subframe" in msg:
+                    self._scene.scene_info.frame_subframe = float(msg["frame_subframe"])
+                self._scene.revision += 1
+                rev = self._scene.revision
+        return rev
 
     def _select_target(self, preferred_pid: int) -> tuple[SessionInfo, int]:
         sessions = discover_sessions()
@@ -1123,17 +1732,32 @@ class LiveLinkClient:
                     if not chunk:
                         break
                     buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        if line.strip():
-                            self._apply_message(json.loads(line.decode("utf-8")), sock)
+                    lines = buf.split(b"\n")
+                    buf = lines.pop()
+                    latest_rev = 0
+                    for line in lines:
+                        if not line.strip():
+                            continue
+                        try:
+                            msg = json.loads(line.decode("utf-8"))
+                            if not isinstance(msg, dict):
+                                continue
+                            rev = self._apply_message(msg, sock)
+                        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError, struct.error):
+                            continue
+                        if rev > latest_rev:
+                            latest_rev = rev
+                    if latest_rev:
+                        self._notify(latest_rev)
             except OSError:
                 pass
             finally:
                 self._connected = False
+                self._ready_event.clear()
                 with self._send_lock:
                     self._active_sock = None
                 self._close_shm()
+                self._close_mailboxes()
                 sock.close()
                 with self._lock:
                     self._scene = SceneSnapshot(

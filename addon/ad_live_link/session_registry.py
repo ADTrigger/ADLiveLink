@@ -115,9 +115,12 @@ def write_session(host: str, port: int, shared_memory: str, scene=None) -> Path 
 
 
 def remove_session(pid: int | None = None) -> None:
-    global _started_at
+    global _registered_atexit, _started_at
     if pid is None or pid == os.getpid():
         _started_at = 0.0
+        if _registered_atexit:
+            atexit.unregister(remove_session)
+            _registered_atexit = False
     path = _session_path(pid)
     try:
         path.unlink()

@@ -2,9 +2,29 @@
 
 import bpy
 
+from . import panel
+from .app_bus import (
+    get_connected_clients,
+    on_client_event,
+    publish,
+    subscribe,
+    unsubscribe,
+)
 from .config import __addon_name__
+from .preferences import ADLiveLinkPreferences
 from .runtime import runtime
-from .ui import register_ui, unregister_ui
+
+__all__ = [
+    "ADLiveLinkPreferences",
+    "bl_info",
+    "get_connected_clients",
+    "on_client_event",
+    "publish",
+    "register",
+    "runtime",
+    "subscribe",
+    "unsubscribe",
+]
 
 bl_info = {
     "name": "ADLiveLink",
@@ -18,7 +38,8 @@ bl_info = {
 
 
 def register():
-    register_ui()
+    bpy.utils.register_class(ADLiveLinkPreferences)
+    panel.register()
     # Blender exposes restricted data while importing an add-on during startup.
     # Defer access to bpy.data until the first timer tick.
     bpy.app.timers.register(runtime.start_deferred, first_interval=0.0)
@@ -29,5 +50,6 @@ def unregister():
     if bpy.app.timers.is_registered(runtime.start_deferred):
         bpy.app.timers.unregister(runtime.start_deferred)
     runtime.stop()
-    unregister_ui()
+    panel.unregister()
+    bpy.utils.unregister_class(ADLiveLinkPreferences)
     print(f"{__addon_name__} ADLiveLink stopped")

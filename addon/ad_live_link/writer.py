@@ -7,6 +7,7 @@ import base64
 import contextlib
 import ctypes
 import io
+import mmap
 import traceback
 from uuid import uuid4
 
@@ -21,6 +22,7 @@ from .transport import IncomingSharedMemoryCache
 from .uuid_registry import UUID_PROPERTY, ensure_uuid
 
 _RESERVED_PROP_KEYS = frozenset({UUID_PROPERTY, "_RNA_UI"})
+_UUID_INDEX: dict[str, object] = {}
 
 
 def _apply_custom_properties(data_block, custom_props) -> tuple[bool, str]:
@@ -50,10 +52,41 @@ def _parse_matrix(raw) -> Matrix | None:
 def _find_in_collection(collection, target_uuid: str):
     if not target_uuid:
         return None
+    indexed = _UUID_INDEX.get(target_uuid)
+    if indexed is not None:
+        try:
+            indexed.as_pointer()
+            return indexed
+        except ReferenceError:
+            _UUID_INDEX.pop(target_uuid, None)
     for item in collection:
-        if item.get(UUID_PROPERTY) == target_uuid or ensure_uuid(item) == target_uuid:
+        if item.get(UUID_PROPERTY) == target_uuid:
+            _UUID_INDEX[target_uuid] = item
             return item
     return None
+
+
+def _index_uuid(item) -> None:
+    uuid_value = item.get(UUID_PROPERTY)
+    if uuid_value:
+        _UUID_INDEX[str(uuid_value)] = item
+
+
+def rebuild_uuid_index() -> int:
+    """Rebuild the uuid -> ID index from the current bpy.data collections."""
+
+    _UUID_INDEX.clear()
+    for collection_name in dict.fromkeys(_TARGET_COLLECTIONS.values()):
+        collection = getattr(bpy.data, collection_name, None)
+        if collection is None:
+            continue
+        for item in collection:
+            _index_uuid(item)
+    return len(_UUID_INDEX)
+
+
+def clear_uuid_index() -> None:
+    _UUID_INDEX.clear()
 
 
 def _find_material_by_uuid(material_uuid: str):
@@ -192,20 +225,10 @@ def apply_mesh_vertices_write(
     if vertex_count == 0:
         return True, "", mesh, mesh_uuid
 
-    shm_info = command.get("shared_memory")
-    if not isinstance(shm_info, dict):
-        return False, "Missing shared_memory descriptor", mesh, mesh_uuid
-    shm_name = str(shm_info.get("name") or "")
-    offset = int(shm_info.get("offset", 0))
-    size = int(shm_info.get("size", coordinates_bytes))
-    total_size = int(shm_info.get("total_size", 0))
-    if not shm_name or size < coordinates_bytes:
-        return False, "Invalid shared_memory descriptor", mesh, mesh_uuid
-
     try:
-        mapping = shm_cache.get_mapping(shm_name, offset + coordinates_bytes, total_size=total_size, owner=client_key)
-    except OSError as exc:
-        return False, f"Failed to open shared memory '{shm_name}': {exc}", mesh, mesh_uuid
+        buffer, base = _payload_buffer(command, shm_cache, coordinates_bytes, client_key)
+    except (OSError, ValueError) as exc:
+        return False, f"Failed to read shared memory payload: {exc}", mesh, mesh_uuid
 
     copied = False
     attributes = getattr(mesh, "attributes", None)
@@ -215,19 +238,19 @@ def apply_mesh_vertices_write(
             dst_ptr = pos_attr.data[0].as_pointer()
             if dst_ptr:
                 if np is not None:
-                    src_arr = np.frombuffer(mapping, dtype=np.float32, count=vertex_count * 3, offset=offset)
+                    src_arr = np.frombuffer(buffer, dtype=np.float32, count=vertex_count * 3, offset=base)
                     ctypes.memmove(dst_ptr, src_arr.ctypes.data, coordinates_bytes)
                 else:
-                    ctypes.memmove(dst_ptr, mapping[offset:offset + coordinates_bytes], coordinates_bytes)
+                    ctypes.memmove(dst_ptr, buffer[base:base + coordinates_bytes], coordinates_bytes)
                 copied = True
 
     if not copied:
         if np is not None:
-            coords = np.frombuffer(mapping, dtype=np.float32, count=vertex_count * 3, offset=offset)
+            coords = np.frombuffer(buffer, dtype=np.float32, count=vertex_count * 3, offset=base)
             mesh.vertices.foreach_set("co", coords)
         else:
             coords = array("f")
-            coords.frombytes(mapping[offset:offset + coordinates_bytes])
+            coords.frombytes(buffer[base:base + coordinates_bytes])
             mesh.vertices.foreach_set("co", coords)
 
     if command.get("update_normals", True):
@@ -235,6 +258,61 @@ def apply_mesh_vertices_write(
     else:
         mesh.update_tag()
     return True, "", mesh, mesh_uuid
+
+
+def _snapshot_mesh_arrays(mesh) -> dict | None:
+    """Capture the geometry arrays needed to restore a mesh if a replacement write fails."""
+
+    vertex_count = len(mesh.vertices)
+    loop_count = len(mesh.loops)
+    polygon_count = len(mesh.polygons)
+    if vertex_count == 0 and polygon_count == 0:
+        return None
+    co = array("f", bytes(vertex_count * 12))
+    mesh.vertices.foreach_get("co", co)
+    loops = array("i", bytes(loop_count * 4))
+    mesh.loops.foreach_get("vertex_index", loops)
+    loop_start = array("i", bytes(polygon_count * 4))
+    loop_total = array("i", bytes(polygon_count * 4))
+    material_index = array("i", bytes(polygon_count * 4))
+    mesh.polygons.foreach_get("loop_start", loop_start)
+    mesh.polygons.foreach_get("loop_total", loop_total)
+    mesh.polygons.foreach_get("material_index", material_index)
+    uvs = []
+    for layer in mesh.uv_layers:
+        data = array("f", bytes(loop_count * 8))
+        layer.uv.foreach_get("vector", data)
+        uvs.append((layer.name, data))
+    return {
+        "vertex_count": vertex_count,
+        "loop_count": loop_count,
+        "polygon_count": polygon_count,
+        "co": co,
+        "loops": loops,
+        "loop_start": loop_start,
+        "loop_total": loop_total,
+        "material_index": material_index,
+        "uvs": uvs,
+    }
+
+
+def _restore_mesh_arrays(mesh, snapshot: dict) -> None:
+    mesh.clear_geometry()
+    if snapshot["vertex_count"]:
+        mesh.vertices.add(snapshot["vertex_count"])
+    if snapshot["loop_count"]:
+        mesh.loops.add(snapshot["loop_count"])
+    if snapshot["polygon_count"]:
+        mesh.polygons.add(snapshot["polygon_count"])
+    mesh.vertices.foreach_set("co", snapshot["co"])
+    mesh.loops.foreach_set("vertex_index", snapshot["loops"])
+    mesh.polygons.foreach_set("loop_start", snapshot["loop_start"])
+    mesh.polygons.foreach_set("loop_total", snapshot["loop_total"])
+    mesh.polygons.foreach_set("material_index", snapshot["material_index"])
+    for name, data in snapshot["uvs"]:
+        layer = mesh.uv_layers.get(name) or mesh.uv_layers.new(name=name)
+        layer.uv.foreach_set("vector", data)
+    mesh.update()
 
 
 def apply_mesh_data_write(
@@ -266,90 +344,123 @@ def apply_mesh_data_write(
     if vertex_count < 0 or index_count < 0 or (index_count % 3) != 0:
         return False, "Invalid vertex_count or index_count (must be multiple of 3)", mesh, mesh_uuid
     triangle_count = index_count // 3
+    if index_count > 0 and vertex_count == 0:
+        return False, "index_count requires vertex_count > 0", mesh, mesh_uuid
 
     co_bytes = int(command.get("coordinates_bytes", vertex_count * 12))
     idx_bytes = int(command.get("indices_bytes", index_count * 4))
     mat_idx_bytes = int(command.get("material_indices_bytes", 0))
     uv_bytes = int(command.get("uvs_bytes", 0))
-    total_payload = co_bytes + idx_bytes + mat_idx_bytes + uv_bytes
+    tri_loop_bytes = int(command.get("triangle_loops_bytes", 0))
+    if co_bytes != vertex_count * 12:
+        return False, f"coordinates_bytes must equal vertex_count * 12 ({vertex_count * 12})", mesh, mesh_uuid
+    if idx_bytes != index_count * 4:
+        return False, f"indices_bytes must equal index_count * 4 ({index_count * 4})", mesh, mesh_uuid
+    if mat_idx_bytes not in (0, triangle_count * 4):
+        return False, "material_indices_bytes must be 0 or triangle_count * 4", mesh, mesh_uuid
+    if uv_bytes not in (0, index_count * 8):
+        return False, "uvs_bytes must be 0 or index_count * 8", mesh, mesh_uuid
+    if tri_loop_bytes not in (0, index_count * 4):
+        return False, "triangle_loops_bytes must be 0 or index_count * 4", mesh, mesh_uuid
+    total_payload = co_bytes + idx_bytes + mat_idx_bytes + uv_bytes + tri_loop_bytes
 
-    mapping = None
-    offset = 0
+    buffer = None
+    base = 0
     if total_payload > 0:
-        shm_info = command.get("shared_memory")
-        if not isinstance(shm_info, dict):
-            return False, "Missing shared_memory descriptor", mesh, mesh_uuid
-        shm_name = str(shm_info.get("name") or "")
-        offset = int(shm_info.get("offset", 0))
-        size = int(shm_info.get("size", total_payload))
-        total_size = int(shm_info.get("total_size", 0))
-        if not shm_name or size < total_payload:
-            return False, "Invalid shared_memory descriptor", mesh, mesh_uuid
         try:
-            mapping = shm_cache.get_mapping(shm_name, offset + total_payload, total_size=total_size, owner=client_key)
-        except OSError as exc:
-            return False, f"Failed to open shared memory '{shm_name}': {exc}", mesh, mesh_uuid
+            buffer, base = _payload_buffer(command, shm_cache, total_payload, client_key)
+        except (OSError, ValueError) as exc:
+            return False, f"Failed to read shared memory payload: {exc}", mesh, mesh_uuid
 
-    mesh.clear_geometry()
-    if vertex_count > 0:
-        mesh.vertices.add(vertex_count)
+    # Everything that can be validated is checked before the mesh is touched.
     if index_count > 0:
-        mesh.loops.add(index_count)
-    if triangle_count > 0:
-        mesh.polygons.add(triangle_count)
+        idx_offset = base + co_bytes
+        try:
+            if np is not None:
+                max_index = int(np.frombuffer(buffer, dtype=np.uint32, count=index_count, offset=idx_offset).max())
+            else:
+                tmp_indices = array("I")
+                tmp_indices.frombytes(buffer[idx_offset:idx_offset + idx_bytes])
+                max_index = max(tmp_indices)
+        except (ValueError, IndexError) as exc:
+            return False, f"Invalid index buffer: {exc}", mesh, mesh_uuid
+        if max_index >= vertex_count:
+            return False, f"Index {max_index} out of range for {vertex_count} vertices", mesh, mesh_uuid
 
-    pos = offset
-    if vertex_count > 0 and mapping is not None:
-        if np is not None:
-            coords = np.frombuffer(mapping, dtype=np.float32, count=vertex_count * 3, offset=pos)
-            mesh.vertices.foreach_set("co", coords)
-        else:
-            coords = array("f")
-            coords.frombytes(mapping[pos:pos + co_bytes])
-            mesh.vertices.foreach_set("co", coords)
-    pos += co_bytes
+    backup = _snapshot_mesh_arrays(mesh)
+    try:
+        mesh.clear_geometry()
+        if vertex_count > 0:
+            mesh.vertices.add(vertex_count)
+        if index_count > 0:
+            mesh.loops.add(index_count)
+        if triangle_count > 0:
+            mesh.polygons.add(triangle_count)
 
-    if index_count > 0 and mapping is not None:
-        if np is not None:
-            indices = np.frombuffer(mapping, dtype=np.uint32, count=index_count, offset=pos)
-            mesh.loops.foreach_set("vertex_index", indices)
-            loop_starts = np.arange(0, index_count, 3, dtype=np.int32)
-            loop_totals = np.full(triangle_count, 3, dtype=np.int32)
-            mesh.polygons.foreach_set("loop_start", loop_starts)
-            mesh.polygons.foreach_set("loop_total", loop_totals)
-        else:
-            indices = array("I")
-            indices.frombytes(mapping[pos:pos + idx_bytes])
-            mesh.loops.foreach_set("vertex_index", indices)
-            mesh.polygons.foreach_set("loop_start", array("i", range(0, index_count, 3)))
-            mesh.polygons.foreach_set("loop_total", array("i", [3] * triangle_count))
-    pos += idx_bytes
+        pos = base
+        if vertex_count > 0 and buffer is not None:
+            if np is not None:
+                coords = np.frombuffer(buffer, dtype=np.float32, count=vertex_count * 3, offset=pos)
+                mesh.vertices.foreach_set("co", coords)
+            else:
+                coords = array("f")
+                coords.frombytes(buffer[pos:pos + co_bytes])
+                mesh.vertices.foreach_set("co", coords)
+        pos += co_bytes
 
-    if mat_idx_bytes >= triangle_count * 4 and triangle_count > 0 and mapping is not None:
-        if np is not None:
-            mat_indices = np.frombuffer(mapping, dtype=np.int32, count=triangle_count, offset=pos)
-            mesh.polygons.foreach_set("material_index", mat_indices)
-        else:
-            mat_indices = array("i")
-            mat_indices.frombytes(mapping[pos:pos + triangle_count * 4])
-            mesh.polygons.foreach_set("material_index", mat_indices)
-    pos += mat_idx_bytes
+        if index_count > 0 and buffer is not None:
+            if np is not None:
+                indices = np.frombuffer(buffer, dtype=np.uint32, count=index_count, offset=pos)
+                mesh.loops.foreach_set("vertex_index", indices)
+                loop_starts = np.arange(0, index_count, 3, dtype=np.int32)
+                loop_totals = np.full(triangle_count, 3, dtype=np.int32)
+                mesh.polygons.foreach_set("loop_start", loop_starts)
+                mesh.polygons.foreach_set("loop_total", loop_totals)
+            else:
+                indices = array("I")
+                indices.frombytes(buffer[pos:pos + idx_bytes])
+                mesh.loops.foreach_set("vertex_index", indices)
+                mesh.polygons.foreach_set("loop_start", array("i", range(0, index_count, 3)))
+                mesh.polygons.foreach_set("loop_total", array("i", [3] * triangle_count))
+        pos += idx_bytes
 
-    if uv_bytes >= index_count * 8 and index_count > 0 and mapping is not None:
-        uv_layer = mesh.uv_layers.active or mesh.uv_layers.new(name="UVMap")
-        if np is not None:
-            uvs = np.frombuffer(mapping, dtype=np.float32, count=index_count * 2, offset=pos)
-            uv_layer.uv.foreach_set("vector", uvs)
-        else:
-            uvs = array("f")
-            uvs.frombytes(mapping[pos:pos + index_count * 8])
-            uv_layer.uv.foreach_set("vector", uvs)
+        if mat_idx_bytes >= triangle_count * 4 and triangle_count > 0 and buffer is not None:
+            if np is not None:
+                mat_indices = np.frombuffer(buffer, dtype=np.int32, count=triangle_count, offset=pos)
+                mesh.polygons.foreach_set("material_index", mat_indices)
+            else:
+                mat_indices = array("i")
+                mat_indices.frombytes(buffer[pos:pos + triangle_count * 4])
+                mesh.polygons.foreach_set("material_index", mat_indices)
+        pos += mat_idx_bytes
 
-    mesh.update(calc_edges=True)
+        if uv_bytes >= index_count * 8 and index_count > 0 and buffer is not None:
+            uv_layer = mesh.uv_layers.active or mesh.uv_layers.new(name="UVMap")
+            if np is not None:
+                uvs = np.frombuffer(buffer, dtype=np.float32, count=index_count * 2, offset=pos)
+                uv_layer.uv.foreach_set("vector", uvs)
+            else:
+                uvs = array("f")
+                uvs.frombytes(buffer[pos:pos + index_count * 8])
+                uv_layer.uv.foreach_set("vector", uvs)
 
-    ok_props, err_props = _apply_custom_properties(mesh, command.get("custom_properties"))
-    if not ok_props:
-        return False, err_props, mesh, mesh_uuid
+        mesh.update(calc_edges=True)
+
+        ok_props, err_props = _apply_custom_properties(mesh, command.get("custom_properties"))
+        if not ok_props:
+            raise ValueError(err_props)
+    except Exception as exc:
+        if backup is not None:
+            try:
+                _restore_mesh_arrays(mesh, backup)
+                return False, f"{exc} (previous geometry restored)", mesh, mesh_uuid
+            except Exception as restore_exc:
+                return False, f"{exc} (restore failed: {restore_exc})", mesh, mesh_uuid
+        try:
+            mesh.clear_geometry()
+        except Exception:
+            pass
+        return False, str(exc), mesh, mesh_uuid
 
     if created and command.get("create_object", False) and scene is not None:
         obj_name = str(command.get("object_name") or command.get("name") or mesh.name)
@@ -901,7 +1012,78 @@ def apply_rna_property(command: dict, scene, read: bool = False):
         return False, f"{type(exc).__name__}: {exc}", target, target_uuid, None
 
 
+def materialize_payload(
+    command: dict,
+    shm_cache: IncomingSharedMemoryCache,
+    client_key=None,
+    *,
+    cache_mapping: bool = True,
+) -> bool:
+    """Copy a write-back payload into ``command["_payload_bytes"]``.
+
+    Used when a write command cannot run yet (undo transition, text input, missing scene),
+    so the client's shared memory window stays bounded by one timer tick instead of the
+    whole deferral period, and the client may reuse its buffer immediately.
+
+    One-off dedicated blocks (``offset == 0`` and ``total_size == size``) and callers with
+    ``cache_mapping=False`` are mapped transiently and closed immediately after copying so
+    Windows named shared-memory handles are never retained until client disconnect.
+    """
+
+    if command.get("_payload_bytes") is not None:
+        return True
+    shm_info = command.get("shared_memory")
+    if not isinstance(shm_info, dict):
+        return False
+    name = str(shm_info.get("name") or "")
+    offset = int(shm_info.get("offset", 0))
+    size = int(shm_info.get("size", 0))
+    total_size = int(shm_info.get("total_size", 0))
+    if not name or size < 0:
+        return False
+    if size == 0:
+        command["_payload_bytes"] = b""
+        return True
+    is_one_off = (offset == 0 and total_size == size)
+    try:
+        if not cache_mapping or is_one_off:
+            target_size = max(total_size, offset + size)
+            mapping = mmap.mmap(-1, target_size, tagname=name, access=mmap.ACCESS_READ)
+            try:
+                command["_payload_bytes"] = bytes(mapping[offset:offset + size])
+            finally:
+                mapping.close()
+        else:
+            mapping = shm_cache.get_mapping(name, offset + size, total_size=total_size, owner=client_key)
+            command["_payload_bytes"] = bytes(mapping[offset:offset + size])
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _payload_buffer(command: dict, shm_cache: IncomingSharedMemoryCache, needed: int, client_key=None):
+    """Return ``(buffer, base_offset)`` for a command payload, preferring a materialised copy."""
+
+    data = command.get("_payload_bytes")
+    if data is not None:
+        return data, 0
+    shm_info = command.get("shared_memory")
+    if not isinstance(shm_info, dict):
+        raise ValueError("Missing shared_memory descriptor")
+    name = str(shm_info.get("name") or "")
+    offset = int(shm_info.get("offset", 0))
+    size = int(shm_info.get("size", needed))
+    total_size = int(shm_info.get("total_size", 0))
+    if not name or size < needed:
+        raise ValueError("Invalid shared_memory descriptor")
+    mapping = shm_cache.get_mapping(name, offset + needed, total_size=total_size, owner=client_key)
+    return mapping, offset
+
+
 def _read_shm_bytes(command: dict, shm_cache: IncomingSharedMemoryCache, client_key=None) -> bytes:
+    materialized = command.get("_payload_bytes")
+    if materialized is not None:
+        return bytes(materialized)
     shm_info = command.get("shared_memory")
     if not isinstance(shm_info, dict):
         raise ValueError("Missing shared_memory descriptor")
@@ -1028,3 +1210,156 @@ def apply_exec_python(command: dict, shm_cache: IncomingSharedMemoryCache, scene
         tb = traceback.format_exc(limit=-3)
         return False, f"{type(exc).__name__}: {exc}\n{tb}", None, out.getvalue()
     return True, "", _jsonable(env.get("result")), out.getvalue()
+
+
+def _find_modifier(obj, command: dict):
+    modifiers = getattr(obj, "modifiers", None)
+    if modifiers is None:
+        return None, -1, "Object does not support modifiers"
+    name = command.get("name")
+    if name is not None and str(name) != "":
+        name_str = str(name)
+        for idx, mod in enumerate(modifiers):
+            if mod.name == name_str:
+                return mod, idx, ""
+        return None, -1, f"Modifier not found: {name_str}"
+    if "index" in command and command["index"] is not None:
+        idx = int(command["index"])
+        if 0 <= idx < len(modifiers):
+            return modifiers[idx], idx, ""
+        return None, -1, f"Modifier index out of range: {idx}"
+    if "from_index" in command and command["from_index"] is not None:
+        idx = int(command["from_index"])
+        if 0 <= idx < len(modifiers):
+            return modifiers[idx], idx, ""
+        return None, -1, f"Modifier from_index out of range: {idx}"
+    return None, -1, "Missing modifier name or index"
+
+
+def _apply_modifier_fields(mod, command: dict, scene) -> None:
+    if command.get("new_name"):
+        mod.name = str(command["new_name"])
+    for flag in ("show_viewport", "show_render", "show_in_editmode", "show_on_cage", "is_active"):
+        if flag in command and command[flag] is not None and hasattr(mod, flag):
+            setattr(mod, flag, bool(command[flag]))
+
+    props = command.get("properties")
+    if isinstance(props, dict):
+        for key, raw_val in props.items():
+            if not isinstance(key, str) or not hasattr(mod, key):
+                raise ValueError(f"Unknown modifier property: {key}")
+            val = _resolve_rna_value(raw_val, scene)
+            rna_prop = mod.bl_rna.properties.get(key)
+            if rna_prop is not None and rna_prop.type == "ENUM" and getattr(rna_prop, "is_enum_flag", False):
+                if isinstance(val, (list, tuple, set)):
+                    val = set(str(item) for item in val)
+            setattr(mod, key, val)
+
+    node_inputs = command.get("node_inputs")
+    if mod.type == "NODES" and node_inputs is not None:
+        name_to_ident: dict[str, str] = {}
+        ng = getattr(mod, "node_group", None)
+        interface = getattr(ng, "interface", None) if ng is not None else None
+        items_tree = getattr(interface, "items_tree", None) if interface is not None else None
+        if items_tree is not None:
+            for item in items_tree:
+                if getattr(item, "item_type", "") == "SOCKET" and getattr(item, "in_out", "") == "INPUT":
+                    ident = str(getattr(item, "identifier", ""))
+                    if ident:
+                        name_to_ident[str(getattr(item, "name", ident))] = ident
+                        name_to_ident[ident] = ident
+
+        if isinstance(node_inputs, dict):
+            entries = [{"identifier": k, "value": v} for k, v in node_inputs.items()]
+        elif isinstance(node_inputs, list):
+            entries = [e for e in node_inputs if isinstance(e, dict)]
+        else:
+            raise ValueError("node_inputs must be a dict or list of objects")
+
+        props = getattr(mod, "properties", None)
+        sockets = getattr(props, "inputs", None) if props is not None else None
+        if sockets is None:
+            raise ValueError("Modifier does not expose Geometry Nodes inputs")
+
+        for entry in entries:
+            key = str(entry.get("identifier") or entry.get("name") or "")
+            ident = name_to_ident.get(key, key)
+            if not ident:
+                continue
+            socket = getattr(sockets, ident, None)
+            if socket is None:
+                raise ValueError(f"Unknown Geometry Nodes input: {key}")
+            if "value" in entry:
+                socket.value = _resolve_rna_value(entry["value"], scene)
+            if "use_attribute" in entry and entry["use_attribute"] is not None:
+                socket.type = "ATTRIBUTE" if bool(entry["use_attribute"]) else "VALUE"
+            if "attribute_name" in entry and entry["attribute_name"] is not None:
+                socket.attribute_name = str(entry["attribute_name"])
+
+
+def apply_modifier_write(command: dict, uuid_owners: dict[str, int], scene):
+    """Add, remove, reorder, or update modifiers (including Geometry Nodes inputs) on an object."""
+
+    object_uuid = str(command.get("object_uuid") or "")
+    obj = _find_object_by_uuid(object_uuid) if object_uuid else None
+    if obj is None and command.get("object_name"):
+        obj = bpy.data.objects.get(str(command["object_name"]))
+    if obj is None:
+        return False, f"Object not found: {object_uuid or command.get('object_name', '')}", None, object_uuid, None
+
+    actual_uuid = ensure_uuid(obj)
+    action = str(command.get("action") or "UPDATE").upper()
+    modifiers = getattr(obj, "modifiers", None)
+    if modifiers is None:
+        return False, f"Object '{obj.name}' does not support modifiers", obj, actual_uuid, None
+
+    try:
+        if action == "ADD":
+            mod_type = str(command.get("modifier_type") or command.get("type") or "").upper()
+            if not mod_type:
+                return False, "Missing modifier_type for ADD", obj, actual_uuid, None
+            mod_name = str(command.get("name") or mod_type.title())
+            mod = modifiers.new(name=mod_name, type=mod_type)
+            target_idx = command.get("index")
+            if target_idx is not None:
+                cur_idx = len(modifiers) - 1
+                dst_idx = max(0, min(cur_idx, int(target_idx)))
+                if dst_idx != cur_idx:
+                    modifiers.move(cur_idx, dst_idx)
+            _apply_modifier_fields(mod, command, scene)
+            obj.update_tag()
+            final_idx = list(modifiers).index(mod)
+            return True, "", obj, actual_uuid, {"action": "ADD", "name": mod.name, "type": mod.type, "index": final_idx}
+
+        if action == "REMOVE":
+            mod, idx, err = _find_modifier(obj, command)
+            if mod is None:
+                return False, err, obj, actual_uuid, None
+            removed_name = mod.name
+            modifiers.remove(mod)
+            obj.update_tag()
+            return True, "", obj, actual_uuid, {"action": "REMOVE", "name": removed_name, "index": idx}
+
+        if action == "MOVE":
+            mod, from_idx, err = _find_modifier(obj, command)
+            if mod is None:
+                return False, err, obj, actual_uuid, None
+            if "to_index" not in command or command["to_index"] is None:
+                return False, "Missing to_index for MOVE", obj, actual_uuid, None
+            to_idx = max(0, min(len(modifiers) - 1, int(command["to_index"])))
+            if from_idx != to_idx:
+                modifiers.move(from_idx, to_idx)
+            obj.update_tag()
+            return True, "", obj, actual_uuid, {"action": "MOVE", "name": mod.name, "from_index": from_idx, "to_index": to_idx}
+
+        if action == "UPDATE":
+            mod, idx, err = _find_modifier(obj, command)
+            if mod is None:
+                return False, err, obj, actual_uuid, None
+            _apply_modifier_fields(mod, command, scene)
+            obj.update_tag()
+            return True, "", obj, actual_uuid, {"action": "UPDATE", "name": mod.name, "type": mod.type, "index": idx}
+
+        return False, f"Unsupported WRITE_MODIFIER action: {action}", obj, actual_uuid, None
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}", obj, actual_uuid, None

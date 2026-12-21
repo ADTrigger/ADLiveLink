@@ -6,6 +6,8 @@ import math
 
 import bpy
 
+from .uuid_registry import UUID_PROPERTY
+
 
 def _matrix_values(matrix) -> list[float]:
     return [float(value) for row in matrix for value in row]
@@ -146,7 +148,7 @@ def apply_view_state_write(command: dict, scene) -> tuple[bool, str, object | No
         camera_object.update_tag()
         touched = camera_object
         try:
-            touched_uuid = camera_object.get("ad_live_link_uuid") or ""
+            touched_uuid = camera_object.get(UUID_PROPERTY) or ""
         except (AttributeError, TypeError):
             touched_uuid = ""
         if region_3ds:

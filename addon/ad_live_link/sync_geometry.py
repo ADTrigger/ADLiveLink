@@ -1,0 +1,255 @@
+"""L2 syncer for evaluated mesh geometry and mailbox writes (topic: render_geometry)."""
+
+from __future__ import annotations
+
+from time import perf_counter
+import zlib
+
+from .extractor import (
+    collect_mesh_update,
+    collect_mesh_vertices_update,
+    mesh_update_byte_size,
+    mesh_vertices_byte_size,
+)
+
+
+class RenderGeometrySyncer:
+    """Extracts evaluated mesh geometry directly into per-mesh shared memory mailboxes."""
+
+    def __init__(self) -> None:
+        self.mesh_topologies: dict[str, tuple[int, int, int]] = {}
+        self.mesh_scratch: dict[str, dict] = {}
+        self.mesh_mat_hashes: dict[str, int] = {}
+        self.sculpt_payload_hashes: dict[str, tuple] = {}
+        self.suppressed_mesh_echoes: dict[int, float] = {}
+
+    def clear_caches(self) -> None:
+        self.mesh_topologies.clear()
+        self.mesh_scratch.clear()
+        self.sculpt_payload_hashes.clear()
+
+    def reset(self) -> None:
+        self.mesh_topologies.clear()
+        self.mesh_scratch.clear()
+        self.mesh_mat_hashes.clear()
+        self.sculpt_payload_hashes.clear()
+        self.suppressed_mesh_echoes.clear()
+
+    def suppress_echo(self, mesh_ptr: int, duration: float = 0.25) -> None:
+        self.suppressed_mesh_echoes[mesh_ptr] = perf_counter() + duration
+
+    def prune_expired_echoes(self, now: float) -> None:
+        if not self.suppressed_mesh_echoes:
+            return
+        expired = [ptr for ptr, deadline in self.suppressed_mesh_echoes.items() if deadline < now]
+        for ptr in expired:
+            self.suppressed_mesh_echoes.pop(ptr, None)
+
+    def consume_echoes(self, ptrs: set[int]) -> None:
+        for ptr in ptrs:
+            self.suppressed_mesh_echoes.pop(ptr, None)
+
+    def is_echo_suppressed(self, mesh_ptr: int) -> bool:
+        return mesh_ptr in self.suppressed_mesh_echoes
+
+    def collect_mesh_payload(self, control, mesh_uuid: str, evaluated_mesh, *, vertices_only: bool = False):
+        """Fill this mesh's mailbox block directly (zero-copy) and return (metadata, payload view)."""
+        size = mesh_vertices_byte_size(evaluated_mesh) if vertices_only else mesh_update_byte_size(evaluated_mesh)
+        handle = control.mailboxes.begin_write(mesh_uuid, size)
+        try:
+            if vertices_only:
+                metadata, payload = collect_mesh_vertices_update(mesh_uuid, evaluated_mesh, target=handle.view)
+            else:
+                metadata, payload = collect_mesh_update(
+                    mesh_uuid,
+                    evaluated_mesh,
+                    target=handle.view,
+                    scratch=self.mesh_scratch.setdefault(mesh_uuid, {}),
+                )
+        except BaseException:
+            handle.abort()
+            raise
+        metadata["shared_memory"] = handle.commit()
+        return metadata, payload
+
+    @staticmethod
+    def mesh_material_index_hash(mesh) -> int:
+        poly_count = len(mesh.polygons)
+        if poly_count == 0:
+            return 0
+        try:
+            from array import array
+
+            mat_ids = array("i", [0]) * poly_count
+            mesh.polygons.foreach_get("material_index", mat_ids)
+            return zlib.crc32(mat_ids.tobytes())
+        except Exception:
+            return 0
+
+    def extract_for_single_object(
+        self,
+        control,
+        obj,
+        evaluated_obj,
+        mesh_uuid: str,
+        *,
+        mode_category: str,
+        in_non_object_mode: bool,
+        in_sculpt_mode: bool,
+        active_obj,
+        materials_changed: bool,
+    ) -> tuple[str, dict | None, memoryview | bytes | None]:
+        """Extract geometry for the single-instance fast path.
+
+        Returns (status, metadata, payload) where status is one of:
+        'ok', 'empty', or 'unchanged'.
+        """
+        use_original_mesh = (
+            obj.type == "MESH"
+            and in_sculpt_mode
+            and obj == active_obj
+            and not obj.modifiers
+            and obj.data.shape_keys is None
+        )
+        empty_mesh = False
+        metadata = None
+        payload = None
+        topology = None
+
+        if use_original_mesh:
+            source_mesh = obj.data
+            topology = (
+                len(source_mesh.vertices),
+                len(source_mesh.loops),
+                len(source_mesh.polygons),
+            )
+            if topology == self.mesh_topologies.get(mesh_uuid):
+                metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh, vertices_only=True)
+            else:
+                metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh)
+                self.mesh_topologies[mesh_uuid] = topology
+        else:
+            cached_topology = self.mesh_topologies.get(mesh_uuid)
+            try_light_mesh = (
+                obj.type == "MESH"
+                and in_non_object_mode
+                and cached_topology is not None
+                and not materials_changed
+            )
+            evaluated_mesh = evaluated_obj.to_mesh(preserve_all_data_layers=not try_light_mesh)
+            need_full_mesh = False
+            try:
+                if evaluated_mesh is None or len(evaluated_mesh.vertices) == 0:
+                    empty_mesh = True
+                else:
+                    topology = (
+                        len(evaluated_mesh.vertices),
+                        len(evaluated_mesh.loops),
+                        len(evaluated_mesh.polygons),
+                    )
+                    mat_hash = (
+                        self.mesh_material_index_hash(evaluated_mesh)
+                        if (mode_category == "EDIT" and len(obj.material_slots) > 1)
+                        else None
+                    )
+                    mat_assign_changed = (
+                        mat_hash is not None
+                        and self.mesh_mat_hashes.get(mesh_uuid) != mat_hash
+                    )
+                    if try_light_mesh and topology == cached_topology and not mat_assign_changed:
+                        metadata, payload = self.collect_mesh_payload(
+                            control, mesh_uuid, evaluated_mesh, vertices_only=True
+                        )
+                    elif try_light_mesh:
+                        need_full_mesh = True
+                    else:
+                        metadata, payload = self.collect_mesh_payload(control, mesh_uuid, evaluated_mesh)
+                        self.mesh_topologies[mesh_uuid] = topology
+                        if mat_hash is not None:
+                            self.mesh_mat_hashes[mesh_uuid] = mat_hash
+            finally:
+                evaluated_obj.to_mesh_clear()
+
+            if need_full_mesh:
+                evaluated_mesh = evaluated_obj.to_mesh()
+                try:
+                    if evaluated_mesh is None or len(evaluated_mesh.vertices) == 0:
+                        empty_mesh = True
+                    else:
+                        topology = (
+                            len(evaluated_mesh.vertices),
+                            len(evaluated_mesh.loops),
+                            len(evaluated_mesh.polygons),
+                        )
+                        metadata, payload = self.collect_mesh_payload(control, mesh_uuid, evaluated_mesh)
+                        self.mesh_topologies[mesh_uuid] = topology
+                        if mode_category == "EDIT" and len(obj.material_slots) > 1:
+                            self.mesh_mat_hashes[mesh_uuid] = self.mesh_material_index_hash(evaluated_mesh)
+                finally:
+                    evaluated_obj.to_mesh_clear()
+
+        if empty_mesh:
+            return "empty", None, None
+
+        if in_sculpt_mode and payload:
+            payload_sig = (topology, zlib.crc32(payload))
+            if self.sculpt_payload_hashes.get(mesh_uuid) == payload_sig:
+                return "unchanged", None, None
+            self.sculpt_payload_hashes[mesh_uuid] = payload_sig
+
+        return "ok", metadata, payload
+
+    def extract_for_instance(
+        self,
+        control,
+        original_obj,
+        evaluated_obj,
+        mesh_uuid: str,
+        *,
+        in_sculpt_mode: bool,
+        active_obj,
+    ) -> tuple[bool, dict | None, memoryview | bytes | None]:
+        """Extract full geometry for an evaluated depsgraph instance.
+
+        Returns (ok, metadata, payload). When ok is False, the evaluated mesh was empty.
+        """
+        use_original_mesh = (
+            original_obj.type == "MESH"
+            and in_sculpt_mode
+            and original_obj == active_obj
+            and not original_obj.modifiers
+            and original_obj.data is not None
+            and original_obj.data.shape_keys is None
+        )
+        if use_original_mesh:
+            source_mesh = original_obj.data
+            topology = (
+                len(source_mesh.vertices),
+                len(source_mesh.loops),
+                len(source_mesh.polygons),
+            )
+            metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh)
+            self.mesh_topologies[mesh_uuid] = topology
+            return True, metadata, payload
+
+        evaluated_mesh = evaluated_obj.to_mesh()
+        try:
+            if evaluated_mesh is None or len(evaluated_mesh.vertices) == 0:
+                return False, None, None
+            topology = (
+                len(evaluated_mesh.vertices),
+                len(evaluated_mesh.loops),
+                len(evaluated_mesh.polygons),
+            )
+            metadata, payload = self.collect_mesh_payload(control, mesh_uuid, evaluated_mesh)
+            self.mesh_topologies[mesh_uuid] = topology
+            return True, metadata, payload
+        finally:
+            evaluated_obj.to_mesh_clear()
+
+    def prune_stale_meshes(self, control, active_meshes: set[str]) -> None:
+        stale_meshes = set(self.mesh_topologies) - active_meshes
+        for mesh_uuid in stale_meshes:
+            self.mesh_topologies.pop(mesh_uuid, None)
+            self.mesh_scratch.pop(mesh_uuid, None)
+            control.publish({"event": "MESH_DELETE", "mesh_uuid": mesh_uuid})

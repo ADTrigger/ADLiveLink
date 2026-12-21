@@ -11,10 +11,27 @@ try:
 except ImportError:
     np = None
 
-from .uuid_registry import UUID_PROPERTY, ensure_uuid
+from .uuid_registry import UUID_PROPERTY, data_block_kind, ensure_uuid
 
 MESH_CONVERTIBLE_TYPES = frozenset({"MESH", "CURVE", "SURFACE", "FONT", "META"})
 _IGNORED_CUSTOM_PROP_KEYS = frozenset({UUID_PROPERTY, "_RNA_UI"})
+_MODIFIER_SKIP_PROPS = frozenset(
+    {
+        "rna_type",
+        "name",
+        "type",
+        "show_viewport",
+        "show_render",
+        "show_in_editmode",
+        "show_on_cage",
+        "show_expanded",
+        "is_active",
+        "execution_time",
+        "is_override_data",
+        "persistent_uid",
+    }
+)
+_UNSUPPORTED_RNA = object()
 
 
 def _to_json_compatible(value):
@@ -64,7 +81,19 @@ def _matrix_values(matrix) -> list[float]:
     return [float(value) for row in matrix for value in row]
 
 
-def _mesh_binary(mesh) -> tuple[bytearray | bytes, dict]:
+def _scratch_array(scratch, key: str, size: int, dtype):
+    """Return a reusable per-mesh scratch array (avoids per-frame numpy allocations)."""
+    if scratch is not None:
+        existing = scratch.get(key)
+        if isinstance(existing, np.ndarray) and existing.size == size and existing.dtype == dtype:
+            return existing
+        existing = np.empty(size, dtype=dtype)
+        scratch[key] = existing
+        return existing
+    return np.empty(size, dtype=dtype)
+
+
+def _mesh_binary(mesh, target=None, scratch=None) -> tuple[bytearray | bytes | memoryview, dict]:
     """Extract vertex coords, normals, pre-triangulated indices, material indices, and active UVs."""
 
     mesh.calc_loop_triangles()
@@ -93,17 +122,20 @@ def _mesh_binary(mesh) -> tuple[bytearray | bytes, dict]:
     )
 
     if np is not None:
-        buffer = bytearray(total_bytes)
-        view = memoryview(buffer)
+        if target is not None and len(target) >= total_bytes:
+            buffer = target
+        else:
+            buffer = bytearray(total_bytes)
+        view = memoryview(buffer)[:total_bytes]
         offset = 0
         if vertex_count:
             coords = np.frombuffer(view[offset:offset + coordinates_bytes], dtype=np.float32)
             mesh.vertices.foreach_get("co", coords)
         offset += coordinates_bytes
         if per_corner_normals:
-            loop_normals = np.empty(loop_count * 3, dtype=np.float32)
+            loop_normals = _scratch_array(scratch, "loop_normals", loop_count * 3, np.float32)
             mesh.corner_normals.foreach_get("vector", loop_normals)
-            tri_loops_arr = np.empty(index_count, dtype=np.uint32)
+            tri_loops_arr = _scratch_array(scratch, "tri_loops", index_count, np.uint32)
             mesh.loop_triangles.foreach_get("loops", tri_loops_arr)
             dst_normals = np.frombuffer(view[offset:offset + normals_bytes], dtype=np.float32).reshape(index_count, 3)
             dst_normals[:] = loop_normals.reshape(loop_count, 3)[tri_loops_arr]
@@ -161,6 +193,9 @@ def _mesh_binary(mesh) -> tuple[bytearray | bytes, dict]:
             chunks.append(uvs.tobytes())
             chunks.append(tri_loops.tobytes())
         payload = b"".join(chunks)
+        if target is not None:
+            memoryview(target)[:len(payload)] = payload
+            payload = target
 
     metadata = {
         "vertex_count": vertex_count,
@@ -180,7 +215,31 @@ def _mesh_binary(mesh) -> tuple[bytearray | bytes, dict]:
     return payload, metadata
 
 
-def _mesh_positions_binary(mesh) -> tuple[bytearray | bytes, int, int]:
+def mesh_update_byte_size(mesh) -> int:
+    """Exact byte size of the payload that ``_mesh_binary`` produces for this mesh."""
+
+    mesh.calc_loop_triangles()
+    vertex_count = len(mesh.vertices)
+    triangle_count = len(mesh.loop_triangles)
+    index_count = triangle_count * 3
+    loop_count = len(mesh.loops)
+    has_uv = getattr(mesh, "uv_layers", None) is not None and mesh.uv_layers.active is not None and loop_count > 0 and triangle_count > 0
+    per_corner_normals = hasattr(mesh, "corner_normals") and loop_count > 0 and triangle_count > 0
+    return (
+        vertex_count * 12
+        + (index_count * 12 if per_corner_normals else vertex_count * 12)
+        + index_count * 4
+        + triangle_count * 4
+        + (loop_count * 8 if has_uv else 0)
+        + (index_count * 4 if has_uv else 0)
+    )
+
+
+def mesh_vertices_byte_size(mesh) -> int:
+    return len(mesh.vertices) * 12
+
+
+def _mesh_positions_binary(mesh, target=None) -> tuple[bytearray | bytes | memoryview, int, int]:
     vertex_count = len(mesh.vertices)
     coordinates_bytes = vertex_count * 12
     if vertex_count == 0:
@@ -192,14 +251,27 @@ def _mesh_positions_binary(mesh) -> tuple[bytearray | bytes, int, int]:
         if pos_attr is not None and pos_attr.data_type == "FLOAT_VECTOR" and len(pos_attr.data) == vertex_count:
             ptr = pos_attr.data[0].as_pointer()
             if ptr:
+                if target is not None:
+                    if np is not None:
+                        out = np.frombuffer(target, dtype=np.uint8)
+                        ctypes.memmove(out.ctypes.data, ptr, coordinates_bytes)
+                    else:
+                        memoryview(target)[:coordinates_bytes] = ctypes.string_at(ptr, coordinates_bytes)
+                    return target, vertex_count, coordinates_bytes
                 return ctypes.string_at(ptr, coordinates_bytes), vertex_count, coordinates_bytes
     if np is not None:
-        buffer = bytearray(coordinates_bytes)
-        coords = np.frombuffer(memoryview(buffer), dtype=np.float32)
+        if target is not None and len(target) >= coordinates_bytes:
+            buffer = target
+        else:
+            buffer = bytearray(coordinates_bytes)
+        coords = np.frombuffer(memoryview(buffer)[:coordinates_bytes], dtype=np.float32)
         mesh.vertices.foreach_get("co", coords)
         return buffer, vertex_count, coordinates_bytes
     coordinates = array("f", [0.0]) * (vertex_count * 3)
     mesh.vertices.foreach_get("co", coordinates)
+    if target is not None:
+        memoryview(target)[:coordinates_bytes] = coordinates.tobytes()
+        return target, vertex_count, coordinates_bytes
     return coordinates.tobytes(), vertex_count, coordinates_bytes
 
 
@@ -233,10 +305,19 @@ def object_material_uuids(obj) -> list[str | None]:
     return [ensure_uuid(slot.material) if slot.material is not None else None for slot in obj.material_slots]
 
 
-def collect_mesh_update(mesh_uuid: str, evaluated_mesh) -> tuple[dict, bytearray | bytes]:
+def object_collection_names(obj) -> list[str]:
+    """Return sorted unique Blender collection names containing this object."""
+    cols = getattr(obj, "users_collection", None)
+    if not cols:
+        return []
+    names = sorted({str(c.name) for c in cols if getattr(c, "name", "")})
+    return names
+
+
+def collect_mesh_update(mesh_uuid: str, evaluated_mesh, target=None, scratch=None) -> tuple[dict, bytearray | bytes | memoryview]:
     """Extract a full triangulated mesh asset with normals, material indices, and UVs."""
 
-    payload, mesh_meta = _mesh_binary(evaluated_mesh)
+    payload, mesh_meta = _mesh_binary(evaluated_mesh, target=target, scratch=scratch)
     metadata = {
         "event": "MESH_UPDATE",
         "mesh_uuid": mesh_uuid,
@@ -245,10 +326,10 @@ def collect_mesh_update(mesh_uuid: str, evaluated_mesh) -> tuple[dict, bytearray
     return metadata, payload
 
 
-def collect_mesh_vertices_update(mesh_uuid: str, evaluated_mesh) -> tuple[dict, bytearray | bytes]:
+def collect_mesh_vertices_update(mesh_uuid: str, evaluated_mesh, target=None) -> tuple[dict, bytearray | bytes | memoryview]:
     """Extract only vertex positions for topology-unchanged Edit/Sculpt/Pose updates."""
 
-    payload, vertex_count, coordinates_bytes = _mesh_positions_binary(evaluated_mesh)
+    payload, vertex_count, coordinates_bytes = _mesh_positions_binary(evaluated_mesh, target=target)
     metadata = {
         "event": "MESH_VERTICES_UPDATE",
         "mesh_uuid": mesh_uuid,
@@ -275,6 +356,7 @@ def collect_instance_binding(instance, mesh_uuid: str, material_uuids: list[str 
         "object_type": original_obj.type,
         "name": original_obj.name,
         "material_uuids": material_uuids,
+        "collections": object_collection_names(original_obj),
         "matrix_world": _matrix_values(instance.matrix_world),
     }
 
@@ -404,3 +486,231 @@ def collect_scene_object_update(obj, depsgraph=None) -> dict:
             "clip_end": float(cam.clip_end),
         }
     return data
+
+
+def collect_scene_update(scene) -> dict:
+    """Extract scene-level timeline, frame rate, render resolution, unit, and color management metadata."""
+
+    render = scene.render
+    fps = int(getattr(render, "fps", 24))
+    fps_base = float(getattr(render, "fps_base", 1.0))
+    effective_fps = (float(fps) / fps_base) if fps_base > 0.0 else float(fps)
+
+    frame_current = int(getattr(scene, "frame_current", 1))
+    frame_subframe = float(getattr(scene, "frame_subframe", 0.0))
+    frame_start = int(getattr(scene, "frame_start", 1))
+    frame_end = int(getattr(scene, "frame_end", 250))
+    frame_step = max(1, int(getattr(scene, "frame_step", 1)))
+    use_preview_range = bool(getattr(scene, "use_preview_range", False))
+    frame_preview_start = int(getattr(scene, "frame_preview_start", frame_start))
+    frame_preview_end = int(getattr(scene, "frame_preview_end", frame_end))
+
+    span_frames = max(0, frame_end - frame_start + 1)
+    frame_count = ((frame_end - frame_start) // frame_step + 1) if frame_end >= frame_start else 0
+    duration_seconds = (float(span_frames) / effective_fps) if effective_fps > 0.0 else 0.0
+
+    resolution_x = int(getattr(render, "resolution_x", 1920))
+    resolution_y = int(getattr(render, "resolution_y", 1080))
+    resolution_percentage = int(getattr(render, "resolution_percentage", 100))
+    pixel_aspect_x = float(getattr(render, "pixel_aspect_x", 1.0))
+    pixel_aspect_y = float(getattr(render, "pixel_aspect_y", 1.0))
+    render_engine = str(getattr(render, "engine", ""))
+
+    active_cam = getattr(scene, "camera", None)
+    active_camera_uuid = ensure_uuid(active_cam) if active_cam is not None else None
+
+    unit_settings = getattr(scene, "unit_settings", None)
+    unit_system = str(getattr(unit_settings, "system", "METRIC")) if unit_settings is not None else "METRIC"
+    unit_scale_length = float(getattr(unit_settings, "scale_length", 1.0)) if unit_settings is not None else 1.0
+
+    view_settings = getattr(scene, "view_settings", None)
+    view_transform = str(getattr(view_settings, "view_transform", "")) if view_settings is not None else ""
+    look = str(getattr(view_settings, "look", "")) if view_settings is not None else ""
+    exposure = float(getattr(view_settings, "exposure", 0.0)) if view_settings is not None else 0.0
+    gamma = float(getattr(view_settings, "gamma", 1.0)) if view_settings is not None else 1.0
+
+    return {
+        "event": "SCENE_UPDATE",
+        "scene_uuid": ensure_uuid(scene),
+        "name": scene.name,
+        "fps": fps,
+        "fps_base": fps_base,
+        "effective_fps": effective_fps,
+        "frame_current": frame_current,
+        "frame_subframe": frame_subframe,
+        "frame_start": frame_start,
+        "frame_end": frame_end,
+        "frame_step": frame_step,
+        "frame_count": frame_count,
+        "duration_seconds": duration_seconds,
+        "use_preview_range": use_preview_range,
+        "frame_preview_start": frame_preview_start,
+        "frame_preview_end": frame_preview_end,
+        "resolution_x": resolution_x,
+        "resolution_y": resolution_y,
+        "resolution_percentage": resolution_percentage,
+        "pixel_aspect_x": pixel_aspect_x,
+        "pixel_aspect_y": pixel_aspect_y,
+        "render_engine": render_engine,
+        "active_camera_uuid": active_camera_uuid,
+        "unit_system": unit_system,
+        "unit_scale_length": unit_scale_length,
+        "view_transform": view_transform,
+        "look": look,
+        "exposure": exposure,
+        "gamma": gamma,
+        "custom_properties": collect_custom_properties(scene),
+    }
+
+
+def _encode_datablock_ref(data_block) -> dict:
+    return {
+        "$ref": {
+            "target_type": data_block_kind(data_block),
+            "uuid": ensure_uuid(data_block),
+            "name": data_block.name,
+        }
+    }
+
+
+def _serialize_modifier_value(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, bpy.types.ID):
+        return _encode_datablock_ref(value)
+    if hasattr(value, "to_list"):
+        try:
+            return [_serialize_modifier_value(item) for item in value.to_list()]
+        except Exception:
+            return _UNSUPPORTED_RNA
+    if isinstance(value, (list, tuple)):
+        return [_serialize_modifier_value(item) for item in value]
+    if isinstance(value, set):
+        return sorted(str(item) for item in value)
+    try:
+        return [_serialize_modifier_value(item) for item in value]
+    except TypeError:
+        return _UNSUPPORTED_RNA
+
+
+def _serialize_rna_property(owner, prop):
+    try:
+        value = getattr(owner, prop.identifier)
+    except Exception:
+        return _UNSUPPORTED_RNA
+    ptype = prop.type
+    if ptype == "POINTER":
+        if value is None:
+            return None
+        if isinstance(value, bpy.types.ID):
+            return _encode_datablock_ref(value)
+        return _UNSUPPORTED_RNA
+    if ptype == "COLLECTION":
+        return _UNSUPPORTED_RNA
+    if ptype == "ENUM":
+        if getattr(prop, "is_enum_flag", False):
+            return sorted(str(item) for item in value)
+        return str(value)
+    if ptype == "STRING":
+        return str(value)
+    if ptype == "BOOLEAN":
+        if getattr(prop, "is_array", False):
+            return [bool(item) for item in value]
+        return bool(value)
+    if ptype == "INT":
+        if getattr(prop, "is_array", False):
+            return [int(item) for item in value]
+        return int(value)
+    if ptype == "FLOAT":
+        if getattr(prop, "is_array", False):
+            return [float(item) for item in value]
+        return float(value)
+    return _UNSUPPORTED_RNA
+
+
+def _geometry_nodes_inputs(modifier):
+    """Blender 5.x stores Geometry Nodes socket values on modifier.properties.inputs."""
+
+    properties = getattr(modifier, "properties", None)
+    return getattr(properties, "inputs", None) if properties is not None else None
+
+
+def _collect_geometry_nodes_inputs(modifier) -> list[dict]:
+    node_group = getattr(modifier, "node_group", None)
+    if node_group is None:
+        return []
+    interface = getattr(node_group, "interface", None)
+    items_tree = getattr(interface, "items_tree", None) if interface is not None else None
+    if items_tree is None:
+        return []
+    sockets = _geometry_nodes_inputs(modifier)
+    if sockets is None:
+        return []
+    inputs = []
+    for item in items_tree:
+        if getattr(item, "item_type", "") != "SOCKET" or getattr(item, "in_out", "") != "INPUT":
+            continue
+        socket_type = str(getattr(item, "socket_type", ""))
+        if socket_type == "NodeSocketGeometry":
+            continue
+        identifier = str(getattr(item, "identifier", ""))
+        if not identifier:
+            continue
+        socket = getattr(sockets, identifier, None)
+        if socket is None:
+            continue
+        try:
+            encoded_val = _serialize_modifier_value(socket.value)
+        except Exception:
+            encoded_val = _UNSUPPORTED_RNA
+        if encoded_val is _UNSUPPORTED_RNA:
+            encoded_val = None
+        inputs.append(
+            {
+                "identifier": identifier,
+                "name": str(getattr(item, "name", identifier)),
+                "socket_type": socket_type,
+                "value": encoded_val,
+                "use_attribute": str(getattr(socket, "type", "VALUE")) == "ATTRIBUTE",
+                "attribute_name": str(getattr(socket, "attribute_name", "")),
+            }
+        )
+    return inputs
+
+
+def collect_object_modifiers_update(obj) -> dict:
+    """Extract an object's modifier stack, reflected RNA properties, and Geometry Nodes inputs."""
+
+    modifiers_out = []
+    for idx, mod in enumerate(getattr(obj, "modifiers", ())):
+        props = {}
+        for prop in mod.bl_rna.properties:
+            ident = prop.identifier
+            if ident in _MODIFIER_SKIP_PROPS:
+                continue
+            encoded = _serialize_rna_property(mod, prop)
+            if encoded is not _UNSUPPORTED_RNA:
+                props[ident] = encoded
+        entry = {
+            "index": idx,
+            "name": mod.name,
+            "type": mod.type,
+            "show_viewport": bool(getattr(mod, "show_viewport", True)),
+            "show_render": bool(getattr(mod, "show_render", True)),
+            "show_in_editmode": bool(getattr(mod, "show_in_editmode", True)),
+            "show_on_cage": bool(getattr(mod, "show_on_cage", False)),
+            "is_active": bool(getattr(mod, "is_active", False)),
+            "properties": props,
+        }
+        if mod.type == "NODES":
+            ng = getattr(mod, "node_group", None)
+            entry["node_group_uuid"] = ensure_uuid(ng) if ng is not None else None
+            entry["node_group_name"] = ng.name if ng is not None else None
+            entry["node_inputs"] = _collect_geometry_nodes_inputs(mod)
+        modifiers_out.append(entry)
+    return {
+        "event": "OBJECT_MODIFIERS_UPDATE",
+        "object_uuid": ensure_uuid(obj),
+        "object_name": obj.name,
+        "modifiers": modifiers_out,
+    }

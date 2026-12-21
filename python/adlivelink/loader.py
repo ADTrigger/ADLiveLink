@@ -16,6 +16,8 @@ from .types import (
     LightData,
     MaterialData,
     MeshData,
+    ModifierData,
+    SceneInfo,
     SceneObjectData,
     SceneSnapshot,
     ViewState,
@@ -56,11 +58,13 @@ def append_bin(b):
 manifest = {
     "protocol_version": 2,
     "frame": int(scene.frame_current),
+    "scene_info": None,
     "meshes": {},
     "instances": {},
     "materials": {},
     "lights": {},
     "scene_objects": {},
+    "modifiers": {},
     "world": None,
     "view": None,
 }
@@ -82,6 +86,51 @@ def _custom_props(block):
         if val is not None or block[k] is None:
             out[k] = val
     return out
+
+# Scene Info
+_render = scene.render
+_fps = int(getattr(_render, "fps", 24))
+_fps_base = float(getattr(_render, "fps_base", 1.0))
+_effective_fps = (float(_fps) / _fps_base) if _fps_base > 0.0 else float(_fps)
+_f_start = int(getattr(scene, "frame_start", 1))
+_f_end = int(getattr(scene, "frame_end", 250))
+_f_step = max(1, int(getattr(scene, "frame_step", 1)))
+_span = max(0, _f_end - _f_start + 1)
+_f_count = ((_f_end - _f_start) // _f_step + 1) if _f_end >= _f_start else 0
+_dur = (float(_span) / _effective_fps) if _effective_fps > 0.0 else 0.0
+_us = getattr(scene, "unit_settings", None)
+_vs = getattr(scene, "view_settings", None)
+manifest["scene_info"] = {
+    "scene_uuid": uid(scene),
+    "name": scene.name,
+    "fps": _fps,
+    "fps_base": _fps_base,
+    "effective_fps": _effective_fps,
+    "frame_current": int(getattr(scene, "frame_current", 1)),
+    "frame_subframe": float(getattr(scene, "frame_subframe", 0.0)),
+    "frame_start": _f_start,
+    "frame_end": _f_end,
+    "frame_step": _f_step,
+    "frame_count": _f_count,
+    "duration_seconds": _dur,
+    "use_preview_range": bool(getattr(scene, "use_preview_range", False)),
+    "frame_preview_start": int(getattr(scene, "frame_preview_start", _f_start)),
+    "frame_preview_end": int(getattr(scene, "frame_preview_end", _f_end)),
+    "resolution_x": int(getattr(_render, "resolution_x", 1920)),
+    "resolution_y": int(getattr(_render, "resolution_y", 1080)),
+    "resolution_percentage": int(getattr(_render, "resolution_percentage", 100)),
+    "pixel_aspect_x": float(getattr(_render, "pixel_aspect_x", 1.0)),
+    "pixel_aspect_y": float(getattr(_render, "pixel_aspect_y", 1.0)),
+    "render_engine": str(getattr(_render, "engine", "")),
+    "active_camera_uuid": uid(scene.camera) if scene.camera is not None else None,
+    "unit_system": str(getattr(_us, "system", "METRIC")) if _us is not None else "METRIC",
+    "unit_scale_length": float(getattr(_us, "scale_length", 1.0)) if _us is not None else 1.0,
+    "view_transform": str(getattr(_vs, "view_transform", "")) if _vs is not None else "",
+    "look": str(getattr(_vs, "look", "")) if _vs is not None else "",
+    "exposure": float(getattr(_vs, "exposure", 0.0)) if _vs is not None else 0.0,
+    "gamma": float(getattr(_vs, "gamma", 1.0)) if _vs is not None else 1.0,
+    "custom_properties": _custom_props(scene),
+}
 
 # Materials
 for mat in bpy.data.materials:
@@ -178,7 +227,8 @@ for inst in depsgraph.object_instances:
             manifest["meshes"][mesh_u] = {
                 "mesh_uuid": mesh_u, "offset": off, "size": sz,
                 "vertex_count": vc, "index_count": ic, "triangle_count": tc, "loop_count": lc,
-                "has_uv": has_uv, "coordinates_bytes": vc * 12, "normals_bytes": vc * 12,
+                "has_uv": has_uv, "per_corner_normals": False,
+                "coordinates_bytes": vc * 12, "normals_bytes": vc * 12,
                 "indices_bytes": ic * 4, "material_indices_bytes": tc * 4,
                 "uvs_bytes": uv_b, "triangle_loops_bytes": tl_b,
             }
@@ -229,6 +279,83 @@ for obj in scene.objects:
             "matrix_world": mat4(ev.matrix_world), "camera": cam_info,
         }
 
+_MOD_SKIP = {
+    "rna_type", "name", "type", "show_viewport", "show_render",
+    "show_in_editmode", "show_on_cage", "show_expanded", "is_active",
+    "execution_time", "is_override_data", "persistent_uid",
+}
+_UNSUP = object()
+def _db_kind(b):
+    if isinstance(b, bpy.types.Object): return "OBJECT"
+    if isinstance(b, bpy.types.Mesh): return "MESH"
+    if isinstance(b, bpy.types.Material): return "MATERIAL"
+    if isinstance(b, bpy.types.Light): return "LIGHT"
+    if isinstance(b, bpy.types.World): return "WORLD"
+    if isinstance(b, bpy.types.Camera): return "CAMERA"
+    if isinstance(b, bpy.types.Curve): return "CURVE"
+    if isinstance(b, bpy.types.NodeTree): return "NODE_TREE"
+    if isinstance(b, bpy.types.Collection): return "COLLECTION"
+    if isinstance(b, bpy.types.Image): return "IMAGE"
+    if isinstance(b, bpy.types.Armature): return "ARMATURE"
+    return type(b).__name__.upper()
+def _mod_val(v):
+    if v is None or isinstance(v, (bool, int, float, str)): return v
+    if isinstance(v, bpy.types.ID): return {"$ref": {"target_type": _db_kind(v), "uuid": uid(v), "name": v.name}}
+    if hasattr(v, "to_list"): return [_mod_val(x) for x in v.to_list()]
+    if isinstance(v, (list, tuple)): return [_mod_val(x) for x in v]
+    if isinstance(v, set): return sorted(str(x) for x in v)
+    try: return [_mod_val(x) for x in v]
+    except TypeError: return _UNSUP
+for obj in scene.objects:
+    mods = getattr(obj, "modifiers", None)
+    if not mods: continue
+    ou = uid(obj)
+    m_list = []
+    for idx, mod in enumerate(mods):
+        props = {}
+        for p in mod.bl_rna.properties:
+            if p.identifier in _MOD_SKIP: continue
+            try: raw = getattr(mod, p.identifier)
+            except Exception: continue
+            if p.type == "POINTER":
+                if raw is None: props[p.identifier] = None
+                elif isinstance(raw, bpy.types.ID): props[p.identifier] = {"$ref": {"target_type": _db_kind(raw), "uuid": uid(raw), "name": raw.name}}
+            elif p.type == "ENUM":
+                props[p.identifier] = sorted(str(x) for x in raw) if getattr(p, "is_enum_flag", False) else str(raw)
+            elif p.type == "STRING": props[p.identifier] = str(raw)
+            elif p.type == "BOOLEAN": props[p.identifier] = [bool(x) for x in raw] if getattr(p, "is_array", False) else bool(raw)
+            elif p.type == "INT": props[p.identifier] = [int(x) for x in raw] if getattr(p, "is_array", False) else int(raw)
+            elif p.type == "FLOAT": props[p.identifier] = [float(x) for x in raw] if getattr(p, "is_array", False) else float(raw)
+        entry = {
+            "index": idx, "name": mod.name, "type": mod.type,
+            "show_viewport": bool(getattr(mod, "show_viewport", True)),
+            "show_render": bool(getattr(mod, "show_render", True)),
+            "show_in_editmode": bool(getattr(mod, "show_in_editmode", True)),
+            "show_on_cage": bool(getattr(mod, "show_on_cage", False)),
+            "is_active": bool(getattr(mod, "is_active", False)),
+            "properties": props,
+        }
+        if mod.type == "NODES":
+            ng = getattr(mod, "node_group", None)
+            entry["node_group_uuid"] = uid(ng) if ng is not None else None
+            entry["node_group_name"] = ng.name if ng is not None else None
+            ni = []
+            iface = getattr(ng, "interface", None) if ng is not None else None
+            gn_inputs = getattr(getattr(mod, "properties", None), "inputs", None)
+            for it in (getattr(iface, "items_tree", None) or ()):
+                if getattr(it, "item_type", "") != "SOCKET" or getattr(it, "in_out", "") != "INPUT": continue
+                st = str(getattr(it, "socket_type", ""))
+                if st == "NodeSocketGeometry": continue
+                ident = str(getattr(it, "identifier", ""))
+                if not ident: continue
+                sock = getattr(gn_inputs, ident, None) if gn_inputs is not None else None
+                if sock is None: continue
+                ev = _mod_val(getattr(sock, "value", None))
+                ni.append({"identifier": ident, "name": str(getattr(it, "name", ident)), "socket_type": st, "value": None if ev is _UNSUP else ev, "use_attribute": str(getattr(sock, "type", "VALUE")) == "ATTRIBUTE", "attribute_name": str(getattr(sock, "attribute_name", ""))})
+            entry["node_inputs"] = ni
+        m_list.append(entry)
+    manifest["modifiers"][ou] = m_list
+
 if scene.camera is not None:
     c = scene.camera.data
     lens = float(c.lens); sw = float(c.sensor_width)
@@ -261,6 +388,52 @@ def _find_blender(blender_exe: str | os.PathLike[str] | None) -> str:
     )
 
 
+class _SceneBinOwner:
+    """Owns the scene.bin memmap and removes its temp directory once all views are gone.
+
+    Attached to the root ``np.memmap`` object; every ndarray view keeps the root alive
+    through its ``.base`` chain, so the mapping and its temp files live as long as any
+    array handed out by ``load_blend`` is still referenced.
+    """
+
+    __slots__ = ("_mmap", "_directory")
+
+    def __init__(self, mmap_obj, directory: Path) -> None:
+        self._mmap = mmap_obj
+        self._directory = directory
+
+    def close(self) -> None:
+        mmap_obj = self._mmap
+        if mmap_obj is not None:
+            self._mmap = None
+            try:
+                mmap_obj.close()
+            except (BufferError, ValueError):
+                # Exported ndarray views still pin the buffer; the mapping is released
+                # when they are collected and __del__ runs again.
+                pass
+        directory = self._directory
+        if directory is not None:
+            self._directory = None
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _memmap_view(raw: np.memmap, offset: int, dtype, shape: tuple[int, ...]) -> np.ndarray:
+    """Zero-copy ndarray view into the scene.bin mapping (no allocation, no .copy())."""
+    count = 1
+    for dim in shape:
+        count *= dim
+    if count == 0:
+        return np.empty(shape, dtype=dtype)
+    return np.ndarray(shape, dtype=dtype, buffer=raw, offset=offset)
+
+
 def load_blend(
     blend_path: str | os.PathLike[str],
     *,
@@ -274,8 +447,8 @@ def load_blend(
         raise FileNotFoundError(f"Blend file not found: {blend_file}")
     exe = _find_blender(blender_exe)
 
-    with tempfile.TemporaryDirectory(prefix="adlivelink-load-") as tmp:
-        tmp_dir = Path(tmp)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="adlivelink-load-"))
+    try:
         script_path = tmp_dir / "extract.py"
         script_path.write_text(_HEADLESS_EXTRACT_SCRIPT, encoding="utf-8")
 
@@ -283,6 +456,8 @@ def load_blend(
             [exe, "-b", "--factory-startup", str(blend_file), "--python", str(script_path), "--", str(tmp_dir)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -294,7 +469,20 @@ def load_blend(
             )
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        raw_bin = bin_path.read_bytes()
+        # Keep scene.bin on disk and map it read-only-on-write (copy-on-write views are
+        # writable without touching the file) instead of reading the whole file into a
+        # bytes object and copying every block again. The owner deletes the temp
+        # directory when the last array view is dropped.
+        if bin_path.stat().st_size:
+            scene_bin = np.memmap(bin_path, dtype=np.uint8, mode="c")
+            scene_bin._owner = _SceneBinOwner(scene_bin._mmap, tmp_dir)
+        else:
+            # np.memmap refuses a zero-length file; an empty scene has no mesh payload.
+            scene_bin = np.empty(0, dtype=np.uint8)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
     snap = SceneSnapshot(
         frame=int(manifest.get("frame", 0)),
@@ -303,21 +491,27 @@ def load_blend(
     )
 
     for mu, m in manifest["meshes"].items():
-        raw = memoryview(raw_bin)[m["offset"]:m["offset"] + m["size"]]
+        raw = scene_bin[m["offset"]:m["offset"] + m["size"]]
         vc, tc, lc = m["vertex_count"], m["triangle_count"], m["loop_count"]
+        ic = m["index_count"]
         has_uv = bool(m["has_uv"])
+        per_corner_normals = bool(m.get("per_corner_normals", False))
+        normal_rows = ic if per_corner_normals else vc
         pos = 0
-        positions = np.frombuffer(raw[pos:pos + m["coordinates_bytes"]], dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
+        positions = _memmap_view(raw, pos, np.float32, (vc, 3)) if vc else np.empty((0, 3), dtype=np.float32)
         pos += m["coordinates_bytes"]
-        normals = np.frombuffer(raw[pos:pos + m["normals_bytes"]], dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
+        if normal_rows and m["normals_bytes"] >= normal_rows * 12:
+            normals = _memmap_view(raw, pos, np.float32, (normal_rows, 3))
+        else:
+            normals = np.empty((0, 3), dtype=np.float32)
         pos += m["normals_bytes"]
-        indices = np.frombuffer(raw[pos:pos + m["indices_bytes"]], dtype=np.uint32).copy().reshape(tc, 3) if tc else np.empty((0, 3), dtype=np.uint32)
+        indices = _memmap_view(raw, pos, np.uint32, (tc, 3)) if tc else np.empty((0, 3), dtype=np.uint32)
         pos += m["indices_bytes"]
-        mat_indices = np.frombuffer(raw[pos:pos + m["material_indices_bytes"]], dtype=np.int32).copy() if tc else np.empty((0,), dtype=np.int32)
+        mat_indices = _memmap_view(raw, pos, np.int32, (tc,)) if tc else np.empty((0,), dtype=np.int32)
         pos += m["material_indices_bytes"]
-        uvs = np.frombuffer(raw[pos:pos + m["uvs_bytes"]], dtype=np.float32).copy().reshape(lc, 2) if (has_uv and lc) else None
+        uvs = _memmap_view(raw, pos, np.float32, (lc, 2)) if (has_uv and lc) else None
         pos += m["uvs_bytes"]
-        tri_loops = np.frombuffer(raw[pos:pos + m["triangle_loops_bytes"]], dtype=np.uint32).copy().reshape(tc, 3) if (has_uv and tc) else None
+        tri_loops = _memmap_view(raw, pos, np.uint32, (tc, 3)) if (has_uv and tc) else None
         snap.meshes[mu] = MeshData(
             mesh_uuid=mu,
             positions=positions,
@@ -327,6 +521,7 @@ def load_blend(
             uvs=uvs,
             triangle_loops=tri_loops,
             has_uv=has_uv,
+            per_corner_normals=per_corner_normals,
             vertex_revision=1,
             topology_revision=1,
         )
@@ -402,5 +597,58 @@ def load_blend(
             clip_start=float(v["clip_start"]),
             clip_end=float(v["clip_end"]),
         )
+
+    if manifest.get("scene_info") is not None:
+        si = manifest["scene_info"]
+        snap.scene_info = SceneInfo(
+            scene_uuid=str(si.get("scene_uuid", "")),
+            name=str(si.get("name", "")),
+            fps=int(si.get("fps", 24)),
+            fps_base=float(si.get("fps_base", 1.0)),
+            effective_fps=float(si.get("effective_fps", 24.0)),
+            frame_current=int(si.get("frame_current", snap.frame)),
+            frame_subframe=float(si.get("frame_subframe", 0.0)),
+            frame_start=int(si.get("frame_start", 1)),
+            frame_end=int(si.get("frame_end", 250)),
+            frame_step=max(1, int(si.get("frame_step", 1))),
+            frame_count=int(si.get("frame_count", 0)),
+            duration_seconds=float(si.get("duration_seconds", 0.0)),
+            use_preview_range=bool(si.get("use_preview_range", False)),
+            frame_preview_start=int(si.get("frame_preview_start", 1)),
+            frame_preview_end=int(si.get("frame_preview_end", 250)),
+            resolution_x=int(si.get("resolution_x", 1920)),
+            resolution_y=int(si.get("resolution_y", 1080)),
+            resolution_percentage=int(si.get("resolution_percentage", 100)),
+            pixel_aspect_x=float(si.get("pixel_aspect_x", 1.0)),
+            pixel_aspect_y=float(si.get("pixel_aspect_y", 1.0)),
+            render_engine=str(si.get("render_engine", "")),
+            active_camera_uuid=si.get("active_camera_uuid"),
+            unit_system=str(si.get("unit_system", "METRIC")),
+            unit_scale_length=float(si.get("unit_scale_length", 1.0)),
+            view_transform=str(si.get("view_transform", "")),
+            look=str(si.get("look", "")),
+            exposure=float(si.get("exposure", 0.0)),
+            gamma=float(si.get("gamma", 1.0)),
+            custom_properties=dict(si.get("custom_properties") or {}),
+        )
+
+    for oid, mod_list in (manifest.get("modifiers") or {}).items():
+        snap.modifiers[oid] = [
+            ModifierData(
+                index=int(m.get("index", idx)),
+                name=str(m.get("name", "")),
+                type=str(m.get("type", "")),
+                show_viewport=bool(m.get("show_viewport", True)),
+                show_render=bool(m.get("show_render", True)),
+                show_in_editmode=bool(m.get("show_in_editmode", True)),
+                show_on_cage=bool(m.get("show_on_cage", False)),
+                is_active=bool(m.get("is_active", False)),
+                node_group_uuid=m.get("node_group_uuid"),
+                node_group_name=m.get("node_group_name"),
+                properties=dict(m.get("properties") or {}),
+                node_inputs=list(m.get("node_inputs") or []),
+            )
+            for idx, m in enumerate(mod_list)
+        ]
 
     return snap

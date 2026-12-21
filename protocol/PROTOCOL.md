@@ -2,7 +2,7 @@
 
 ADLiveLink uses a dual-channel local IPC architecture:
 - **Control Channel**: Loopback TCP (`127.0.0.1`, default port `8765`, sequential fallback `8766`, `8767`, ... for additional Blender instances), newline-delimited JSON (`JSONL`, UTF-8, `TCP_NODELAY`).
-- **Data Channel**: Windows Named Shared Memory Ring Buffer (64 MiB, 16-byte aligned writes, read-only multi-reader).
+- **Data Channel**: Windows Named Shared Memory. Mesh payloads travel in per-mesh mailbox blocks guarded by a seqlock; other payloads use a ring buffer (size advertised in `READY.shared_memory_size`, 64 MiB by default, configurable in the add-on preferences, 16-byte aligned writes, read-only multi-reader). See §5.
 - **Session Discovery**: `%TEMP%\adev-live-link\sessions\<pid>.json`.
 
 ## 1. Session File Format
@@ -24,26 +24,41 @@ Each active Blender instance writes `<pid>.json`:
 ## 2. Control Events (Blender -> Client)
 | Event | Key Fields | Shared Memory Payload |
 |---|---|---|
-| `READY` | `protocol_version` (2), `control_host`, `control_port`, `shared_memory` | None |
+| `READY` | `protocol_version` (2), `control_host`, `control_port`, `shared_memory`, `shared_memory_size` (bytes; clients must map exactly this size), optional `capabilities` (e.g. `["app_message", "subscriptions"]`) | None |
 | `SCENE_LOADED` | — | None (client should clear prior scene state) |
 | `VIEW_UPDATE` | `source`, `projection` (`PERSP`/`ORTHO`), `matrix_world` (`float[16]` row-major), `fov_degrees`, `lens_mm`, `sensor_width_mm`, `ortho_scale`, `clip_start`, `clip_end` | None |
-| `MESH_UPDATE` | `mesh_uuid`, `mesh` (`vertex_count`, `index_count`, `triangle_count`, `loop_count`, `has_uv`, `*_bytes`), `shared_memory` (`offset`, `size`, `slot`) | 6-section contiguous binary layout (see below) |
+| `MESH_UPDATE` | `mesh_uuid`, `mesh` (`vertex_count`, `index_count`, `triangle_count`, `loop_count`, `has_uv`, `per_corner_normals`, `*_bytes`), `shared_memory` (`offset`, `size`, `slot`) | 6-section contiguous binary layout (see below) |
 | `MESH_VERTICES_UPDATE` | `mesh_uuid`, `vertex_count`, `coordinates_bytes`, `shared_memory` (`offset`, `size`, `slot`) | `float32[V*3]` positions only |
 | `MESH_DELETE` | `mesh_uuid` | None |
 | `INSTANCE_UPDATE` | `object_uuid`, `source_uuid`, `mesh_uuid`, `is_instance`, `object_type`, `name`, `material_uuids`, `matrix_world` | None |
 | `OBJECT_TRANSFORM` | `object_uuid`, `matrix_world` | None |
+| `OBJECT_MODIFIERS_UPDATE` | `object_uuid`, `object_name`, `modifiers` (`[{index, name, type, show_viewport, show_render, show_in_editmode, show_on_cage, is_active, properties, optional node_group_uuid/node_group_name/node_inputs}]`) | None |
 | `OBJECT_DELETE` | `object_uuid` | None |
 | `MATERIAL_UPDATE` | `material_uuid`, `name`, `base_color` (`float[4]`), `metallic`, `roughness`, `use_nodes`, `custom_properties` (`dict`) | None |
 | `MATERIAL_DELETE` | `material_uuid` | None |
 | `WRITE_ACK` | `command`, `ok` (`bool`), `uuid`, optional `request_id`, optional `error`, optional `result` (any JSON), optional `stdout` (sent only to requesting client) | None |
+| `WORLD_CLEARED` | none | The active scene no longer has a World; clients should drop their environment instead of keeping the previous one |
 | `LIGHT_UPDATE` | `object_uuid`, `data_uuid`, `name`, `light_type`, `color` (`float[3]`), `energy`, `matrix_world`, type-specific params | None |
 | `LIGHT_DELETE` | `object_uuid` | None |
 | `WORLD_UPDATE` | `world_uuid`, `name`, `color` (`float[3]`), `strength`, `environment_texture` | None |
+| `SCENE_UPDATE` | `scene_uuid`, `name`, `fps`, `fps_base`, `effective_fps`, `frame_current`, `frame_subframe`, `frame_start`, `frame_end`, `frame_step`, `frame_count`, `duration_seconds`, `use_preview_range`, `frame_preview_start`, `frame_preview_end`, `resolution_x`, `resolution_y`, `resolution_percentage`, `pixel_aspect_x`, `pixel_aspect_y`, `render_engine`, `active_camera_uuid`, `unit_system`, `unit_scale_length`, `view_transform`, `look`, `exposure`, `gamma`, `custom_properties` (`dict`) | None |
 | `SCENE_OBJECT_UPDATE` | `object_uuid`, `object_type`, `name`, `data_uuid`, `matrix_world`, optional `camera` | None |
-| `FRAME_CHANGE` | `frame` | None |
+| `FRAME_CHANGE` | `frame`, optional `frame_subframe` | None |
+| `APP_MESSAGE` | `channel` (`string`, recommended `<app>.<topic>`), `payload` (any JSON, omitted when carried in `shared_memory`) | Optional UTF-8 JSON bytes when payload ≥ 256 KiB |
 
 ## 3. Client Commands (Client -> Blender)
-- `{"event":"REQUEST_SNAPSHOT"}\n`: Request a full scene snapshot.
+- `{"event":"SET_SUBSCRIPTIONS","topics":["app_message"],"request_id":"sub-1"}\n`: Configure which event topics this client receives (requires `"subscriptions"` in `READY.capabilities`).
+  - Supported topics:
+    - `app_message`: `APP_MESSAGE` (directed `WRITE_ACK` and `READY` are always delivered regardless of subscriptions).
+    - `scene_meta`: `SCENE_UPDATE`, `FRAME_CHANGE`, `WORLD_UPDATE`, `WORLD_CLEARED`, `SCENE_LOADED`.
+    - `render_instances`: `INSTANCE_UPDATE`, `OBJECT_TRANSFORM`, `OBJECT_MODIFIERS_UPDATE`, `OBJECT_DELETE`, `SCENE_OBJECT_UPDATE`, `MATERIAL_UPDATE`, `MATERIAL_DELETE`, `LIGHT_UPDATE`, `LIGHT_DELETE`.
+    - `render_geometry`: `MESH_UPDATE`, `MESH_VERTICES_UPDATE`, `MESH_DELETE` (triggers evaluated mesh extraction and shared-memory mailbox writes).
+    - `viewport`: `VIEW_UPDATE` (60Hz 3D viewport camera tracking).
+    - `all`: Shorthand expanding to all 5 topics above. Newly connected clients default to `all` for full backward compatibility.
+  - Recommended immediately after `READY` and before `REQUEST_SNAPSHOT`.
+  - When `request_id` is present, Blender replies with a directed `WRITE_ACK` (`command: "SET_SUBSCRIPTIONS"`, `ok: true`, `result: {"topics": [...]}`). Unknown topic names return `ok: false` with an explanatory `error`.
+  - Blender lazily gates depsgraph extraction, `to_mesh()`, and viewport draw hooks by the union of all connected clients' active topics.
+- `{"event":"REQUEST_SNAPSHOT"}\n`: Request a scene snapshot for the requesting client's subscribed topics. If a client only subscribes to `["app_message"]`, `REQUEST_SNAPSHOT` is a no-op and does not trigger mesh or instance extraction.
 - `{"event":"WRITE_MATERIAL_DATA","material_uuid":"...", ...}\n`: Write material properties and/or custom `IDProperty` entries back to a Blender `bpy.data.materials` datablock.
   - Optional fields: `name`, `base_color` (`float[3..4]`), `metallic`, `roughness`, `use_nodes`, `custom_properties` (`dict`, set key to `null` to delete), `create_if_missing` (`bool`, default `false`), `echo` (`bool`, default `false` suppresses self-echo `MATERIAL_UPDATE`), `request_id` (`str`, requests `WRITE_ACK`).
 - `{"event":"WRITE_MESH_VERTICES","mesh_uuid":"...","vertex_count":V,"coordinates_bytes":V*12,"shared_memory":{"name":"...","offset":0,"size":V*12,"total_size":...}}\n`: Write contiguous `float32[V * 3]` vertex positions from a client-owned Windows named shared memory buffer directly into Blender's mesh `position` attribute buffer (`as_pointer()` + `memmove`, with `foreach_set` fallback).
@@ -51,7 +66,11 @@ Each active Blender instance writes `<pid>.json`:
   - Rejected safely if the target mesh is currently in Edit Mode or if `vertex_count` mismatches.
 - `{"event":"WRITE_MESH_DATA","mesh_uuid":"...","vertex_count":V,"index_count":T*3,"shared_memory":{...}}\n`: Replace full mesh topology or create a new triangulated mesh (and optionally link a new Object via `create_if_missing`, `create_object`, `object_uuid`, `matrix_world`).
   - Shared memory binary layout: `positions` (`float32[V*3]`), `indices` (`uint32[T*3]`), optional `material_indices` (`int32[T]`), optional `uvs` (`float32[T*3*2]`).
+  - Validation contract: `coordinates_bytes == V*12`, `indices_bytes == T*3*4`, `material_indices_bytes ∈ {0, T*4}`, `uvs_bytes ∈ {0, T*3*8}`, and every index must be `< V`. The receiver validates all of this before touching the mesh, and restores the previous geometry if the write still fails mid-way.
+  - Payload staging (client side): payloads ≥ 256 KiB go to a dedicated block (`ad-live-link-in-<pid>-<request_id>`) that stays mapped until the matching `WRITE_ACK` (or a 10 s timeout) releases it; smaller payloads reuse a 32 MiB write ring. Every payload-carrying command carries a `request_id` so the ack can release the buffer.
+  - Deferred commands (undo transition, active text input, missing scene) are copied out of shared memory on receipt, so the client's shared-memory window never exceeds one timer tick. A retry with a freshly staged payload is safe for write-back commands, which replace state rather than append to it.
 - `{"event":"WRITE_OBJECT_TRANSFORM","object_uuid":"...","matrix_world":[16 floats]}\n`: Update an object's world transform, `name`, `material_uuids` slot bindings, and/or `custom_properties`.
+- `{"event":"WRITE_MODIFIER","object_uuid":"...","action":"ADD|REMOVE|MOVE|UPDATE", ...}\n`: Add, remove, reorder (`from_index`/`to_index`), or update modifiers (common visibility flags, RNA `properties` with `{"$ref": ...}` support, and Geometry Nodes `node_inputs`).
 - `{"event":"WRITE_LIGHT_DATA","object_uuid":"...", ...}\n`: Update or create (`create_if_missing`) a Light object (`light_type`, `color`, `energy`, `matrix_world`, `shadow_soft_size`, `angle`, `spot_size`, `spot_blend`, `shape`, `size`, `size_y`, `custom_properties`).
 - `{"event":"WRITE_WORLD_DATA", ...}\n`: Update active or UUID-targeted World (`name`, `color`, `strength`, `environment_texture` file path or `null` to unlink, `custom_properties`).
 - `{"event":"WRITE_CAMERA_DATA","object_uuid":"...", ...}\n`: Update or create (`create_if_missing`) a Camera object (`matrix_world`, `camera_type`, `lens_mm`, `sensor_width_mm`, `ortho_scale`, `clip_start`, `clip_end`, `set_active`, `custom_properties`).
@@ -65,13 +84,51 @@ Each active Blender instance writes `<pid>.json`:
 - `{"event":"WRITE_BINARY_BLOB","target_type":"...","uuid":"...","key":"...","size":N,"shared_memory":{...}}\n`: Store raw bytes as an ID property (persisted in the `.blend`; falls back to base64 string `<key>__b64` if bytes IDProperties are unavailable). `"delete":true` removes it. Ack `result`: `{storage,size}`.
 - `{"event":"WRITE_RNA_PROPERTY","target_type":"...","uuid":"...","data_path":"modifiers['Sub'].levels","value":3}\n`: Set any RNA / ID property through a Python-style path (`attr`, `['key']`, `[index]` steps; e.g. `location[2]`, `["my_prop"]`, `node_tree.nodes['Principled BSDF'].inputs['Roughness'].default_value`). `value` may be `{"$ref":{"target_type":...,"uuid":...}}` to assign a datablock pointer. Ack `result`: the value read back.
 - `{"event":"READ_RNA_PROPERTY", ... "data_path":"..."}\n`: Same addressing, returns the current value in ack `result`.
-- `{"event":"EXEC_PYTHON","code":"...","args":<json>}\n`: Execute a script on Blender's main thread with `bpy`, `args`, `scene`, `payload` (bytes from optional `shared_memory`) in scope; assign `result` to return JSON-able data. Ack carries `result` and captured `stdout`. **Disabled by default**: the user must tick *Allow remote script execution* in the Blender ADLiveLink panel, otherwise the ack is `ok:false` with an explanatory `error`.
+- `{"event":"EXEC_PYTHON","code":"...","args":<json>}\n`: Execute a script on Blender's main thread with `bpy`, `args`, `scene`, `payload` (bytes from optional `shared_memory`) in scope; assign `result` to return JSON-able data. Ack carries `result` and captured `stdout`. **Disabled by default**: enable *Allow remote script execution* in the ADLiveLink add-on preferences, otherwise the ack is `ok:false` with an explanatory `error`.
+
+### Transient application messaging (`APP_MESSAGE`)
+Strictly transient (never modifies `bpy.data`, never enters the Undo stack, never increments `SceneState.revision`):
+- `{"event":"APP_MESSAGE","channel":"<app>.<topic>","payload":<json>,"request_id":"..."}\n`: Deliver an application-level message to in-process Blender add-ons subscribed via `ad_live_link.subscribe(channel, cb)`.
+  - Large payloads (≥ 256 KiB) may be staged via the client-owned `shared_memory` descriptor carrying UTF-8 JSON bytes instead of inline `payload`.
+  - When `request_id` is present, Blender replies to the sending client with `WRITE_ACK` (`command: "APP_MESSAGE"`, `ok`, `uuid: channel`, `result`, `error`). If no subscriber matches, `ok` is `false` with an explanatory `error`.
+  - In the reverse direction (Blender → Client), add-ons call `ad_live_link.publish(channel, payload, client_id=None, coalesce_key=None)` to send `APP_MESSAGE` events to one or all connected clients.
 
 ## 4. `MESH_UPDATE` Shared Memory Binary Layout
 Starting at `shared_memory.offset`, all sections are packed contiguously in little-endian order:
 1. `coordinates`: `float32[vertex_count * 3]` (`coordinates_bytes = V * 12`)
-2. `normals`: `float32[vertex_count * 3]` (`normals_bytes = V * 12`)
+2. `normals`: `float32[vertex_count * 3]` (`normals_bytes = V * 12`) when `per_corner_normals == false`;
+   `float32[index_count * 3]` (`normals_bytes = I * 12`) when `per_corner_normals == true` — one normal per
+   triangle corner, ordered by `indices` (i.e. `normals[3 * t + k]` belongs to `indices[3 * t + k]`).
+   Per-corner normals preserve split/hard-edge shading; consumers must branch on the flag instead of
+   assuming `vertex_count` rows.
 3. `indices`: `uint32[index_count]` (`indices_bytes = T * 3 * 4`, pre-triangulated)
 4. `material_indices`: `int32[triangle_count]` (`material_indices_bytes = T * 4`)
 5. `uvs` (when `has_uv == true`): `float32[loop_count * 2]` (`uvs_bytes = L * 8`)
 6. `triangle_loops` (when `has_uv == true`): `uint32[index_count]` (`triangle_loops_bytes = T * 3 * 4`)
+
+## 5. Shared Memory Payload Transport
+
+Every event that carries a payload (mesh data, ...) includes a `shared_memory` descriptor:
+
+```json
+{"name": "ad-live-link-<uuid>-mb-7", "offset": 64, "size": 9830400, "total_size": 9830464,
+ "mailbox": true, "revision": 12}
+```
+
+- **Mesh mailbox path** (`mailbox: true`, used by every message carrying `mesh_uuid`): `name` is a
+  per-mesh block that is **reused across updates**; `offset` is the payload start (64). The block
+  header is a seqlock: `uint64 sequence` (odd = write in progress, even = completed revision) followed
+  by `uint64 payload_size`. Readers must copy the slice and accept it only when the sequence is even
+  and unchanged before and after the copy; a slice superseded by a newer revision is skipped because
+  the newer revision's message follows on the control channel. This is why a snapshot can never
+  overwrite itself and a slow reader never loses data to block recycling.
+- **Ring path** (payloads without `mesh_uuid`): `name` is the ring buffer, `offset`/`size` locate the
+  slice, `generation` lets readers detect a wrap-around overwrite after `memcpy` (the slice is only
+  valid if the ring generation still matches, or the ring wrapped exactly once and stopped before this
+  slice); otherwise the client must request a snapshot.
+- **Block lifetime**: a mailbox block lives for as long as its mesh (or the session); it is released on
+  `MESH_DELETE`, on scene load, and when the session stops. When a payload outgrows a block the block is
+  reallocated with a new name, and the replaced block stays mapped for 10 s so in-flight readers finish.
+  Mailbox memory therefore tracks live geometry size rather than update rate.
+- The ring buffer size is per-session and published in `READY.shared_memory_size`; clients must map
+  exactly that many bytes and must not assume 64 MiB.

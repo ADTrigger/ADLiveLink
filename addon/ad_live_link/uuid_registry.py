@@ -37,6 +37,7 @@ def ensure_uuid(data_block) -> str:
 
 def _all_data_blocks() -> Iterable:
     collections = (
+        bpy.data.scenes,
         bpy.data.objects,
         bpy.data.meshes,
         bpy.data.materials,
@@ -44,6 +45,7 @@ def _all_data_blocks() -> Iterable:
         bpy.data.worlds,
         bpy.data.cameras,
         bpy.data.curves,
+        bpy.data.node_groups,
     )
     for collection in collections:
         yield from collection
@@ -81,6 +83,8 @@ def ensure_unique_uuid(data_block, owners: dict[str, int]) -> str:
 
 
 def data_block_kind(data_block) -> str:
+    if isinstance(data_block, bpy.types.Scene):
+        return "SCENE"
     if isinstance(data_block, bpy.types.Object):
         return "OBJECT"
     if isinstance(data_block, bpy.types.Mesh):
@@ -95,4 +99,12 @@ def data_block_kind(data_block) -> str:
         return "CAMERA"
     if isinstance(data_block, bpy.types.Curve):
         return "CURVE"
+    if isinstance(data_block, bpy.types.NodeTree):
+        return "NODE_TREE"
+    if isinstance(data_block, bpy.types.Collection):
+        return "COLLECTION"
+    if isinstance(data_block, bpy.types.Image):
+        return "IMAGE"
+    if isinstance(data_block, bpy.types.Armature):
+        return "ARMATURE"
     return type(data_block).__name__.upper()
