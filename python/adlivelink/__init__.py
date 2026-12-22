@@ -5,6 +5,7 @@ from .loader import load_blend
 from .sessions import discover_sessions
 from .types import (
     AppMessage,
+    ColorAttributeData,
     InstanceData,
     LightData,
     MaterialData,
@@ -14,6 +15,7 @@ from .types import (
     SceneObjectData,
     SceneSnapshot,
     SessionInfo,
+    VertexGroupWeights,
     ViewState,
     WorldData,
     WriteAck,
@@ -21,6 +23,7 @@ from .types import (
 
 __all__ = [
     "AppMessage",
+    "ColorAttributeData",
     "InstanceData",
     "LightData",
     "LiveLinkClient",
@@ -31,6 +34,7 @@ __all__ = [
     "SceneObjectData",
     "SceneSnapshot",
     "SessionInfo",
+    "VertexGroupWeights",
     "ViewState",
     "WorldData",
     "WriteAck",

@@ -8,6 +8,7 @@ import zlib
 from .extractor import (
     collect_mesh_update,
     collect_mesh_vertices_update,
+    extract_vertex_weights,
     mesh_update_byte_size,
     mesh_vertices_byte_size,
 )
@@ -52,9 +53,31 @@ class RenderGeometrySyncer:
     def is_echo_suppressed(self, mesh_ptr: int) -> bool:
         return mesh_ptr in self.suppressed_mesh_echoes
 
-    def collect_mesh_payload(self, control, mesh_uuid: str, evaluated_mesh, *, vertices_only: bool = False):
+    @staticmethod
+    def _vertex_group_names(owner_obj) -> list[str]:
+        if owner_obj is None:
+            return []
+        vgroups = getattr(owner_obj, "vertex_groups", None)
+        if not vgroups:
+            return []
+        return [str(vg.name) for vg in vgroups]
+
+    def collect_mesh_payload(
+        self,
+        control,
+        mesh_uuid: str,
+        evaluated_mesh,
+        *,
+        vertices_only: bool = False,
+        owner_obj=None,
+    ):
         """Fill this mesh's mailbox block directly (zero-copy) and return (metadata, payload view)."""
-        size = mesh_vertices_byte_size(evaluated_mesh) if vertices_only else mesh_update_byte_size(evaluated_mesh)
+        if vertices_only:
+            size = mesh_vertices_byte_size(evaluated_mesh)
+            vertex_weights = None
+        else:
+            vertex_weights = extract_vertex_weights(evaluated_mesh, self._vertex_group_names(owner_obj))
+            size = mesh_update_byte_size(evaluated_mesh, vertex_weights=vertex_weights)
         handle = control.mailboxes.begin_write(mesh_uuid, size)
         try:
             if vertices_only:
@@ -65,6 +88,7 @@ class RenderGeometrySyncer:
                     evaluated_mesh,
                     target=handle.view,
                     scratch=self.mesh_scratch.setdefault(mesh_uuid, {}),
+                    vertex_weights=vertex_weights,
                 )
         except BaseException:
             handle.abort()
@@ -98,6 +122,7 @@ class RenderGeometrySyncer:
         in_sculpt_mode: bool,
         active_obj,
         materials_changed: bool,
+        depsgraph=None,
     ) -> tuple[str, dict | None, memoryview | bytes | None]:
         """Extract geometry for the single-instance fast path.
 
@@ -126,17 +151,22 @@ class RenderGeometrySyncer:
             if topology == self.mesh_topologies.get(mesh_uuid):
                 metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh, vertices_only=True)
             else:
-                metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh)
+                metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh, owner_obj=obj)
                 self.mesh_topologies[mesh_uuid] = topology
         else:
             cached_topology = self.mesh_topologies.get(mesh_uuid)
             try_light_mesh = (
                 obj.type == "MESH"
-                and in_non_object_mode
+                and mode_category in {"EDIT", "SCULPT", "POSE"}
                 and cached_topology is not None
                 and not materials_changed
             )
-            evaluated_mesh = evaluated_obj.to_mesh(preserve_all_data_layers=not try_light_mesh)
+            preserve_layers = (not try_light_mesh) and (depsgraph is not None)
+            evaluated_mesh = (
+                evaluated_obj.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+                if preserve_layers
+                else evaluated_obj.to_mesh()
+            )
             need_full_mesh = False
             try:
                 if evaluated_mesh is None or len(evaluated_mesh.vertices) == 0:
@@ -163,7 +193,9 @@ class RenderGeometrySyncer:
                     elif try_light_mesh:
                         need_full_mesh = True
                     else:
-                        metadata, payload = self.collect_mesh_payload(control, mesh_uuid, evaluated_mesh)
+                        metadata, payload = self.collect_mesh_payload(
+                            control, mesh_uuid, evaluated_mesh, owner_obj=obj
+                        )
                         self.mesh_topologies[mesh_uuid] = topology
                         if mat_hash is not None:
                             self.mesh_mat_hashes[mesh_uuid] = mat_hash
@@ -171,7 +203,11 @@ class RenderGeometrySyncer:
                 evaluated_obj.to_mesh_clear()
 
             if need_full_mesh:
-                evaluated_mesh = evaluated_obj.to_mesh()
+                evaluated_mesh = (
+                    evaluated_obj.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+                    if depsgraph is not None
+                    else evaluated_obj.to_mesh()
+                )
                 try:
                     if evaluated_mesh is None or len(evaluated_mesh.vertices) == 0:
                         empty_mesh = True
@@ -181,7 +217,9 @@ class RenderGeometrySyncer:
                             len(evaluated_mesh.loops),
                             len(evaluated_mesh.polygons),
                         )
-                        metadata, payload = self.collect_mesh_payload(control, mesh_uuid, evaluated_mesh)
+                        metadata, payload = self.collect_mesh_payload(
+                            control, mesh_uuid, evaluated_mesh, owner_obj=obj
+                        )
                         self.mesh_topologies[mesh_uuid] = topology
                         if mode_category == "EDIT" and len(obj.material_slots) > 1:
                             self.mesh_mat_hashes[mesh_uuid] = self.mesh_material_index_hash(evaluated_mesh)
@@ -208,6 +246,7 @@ class RenderGeometrySyncer:
         *,
         in_sculpt_mode: bool,
         active_obj,
+        depsgraph=None,
     ) -> tuple[bool, dict | None, memoryview | bytes | None]:
         """Extract full geometry for an evaluated depsgraph instance.
 
@@ -228,11 +267,15 @@ class RenderGeometrySyncer:
                 len(source_mesh.loops),
                 len(source_mesh.polygons),
             )
-            metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh)
+            metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh, owner_obj=original_obj)
             self.mesh_topologies[mesh_uuid] = topology
             return True, metadata, payload
 
-        evaluated_mesh = evaluated_obj.to_mesh()
+        evaluated_mesh = (
+            evaluated_obj.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+            if depsgraph is not None
+            else evaluated_obj.to_mesh()
+        )
         try:
             if evaluated_mesh is None or len(evaluated_mesh.vertices) == 0:
                 return False, None, None
@@ -241,7 +284,9 @@ class RenderGeometrySyncer:
                 len(evaluated_mesh.loops),
                 len(evaluated_mesh.polygons),
             )
-            metadata, payload = self.collect_mesh_payload(control, mesh_uuid, evaluated_mesh)
+            metadata, payload = self.collect_mesh_payload(
+                control, mesh_uuid, evaluated_mesh, owner_obj=original_obj
+            )
             self.mesh_topologies[mesh_uuid] = topology
             return True, metadata, payload
         finally:

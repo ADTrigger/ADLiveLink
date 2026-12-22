@@ -103,8 +103,16 @@ Starting at `shared_memory.offset`, all sections are packed contiguously in litt
    assuming `vertex_count` rows.
 3. `indices`: `uint32[index_count]` (`indices_bytes = T * 3 * 4`, pre-triangulated)
 4. `material_indices`: `int32[triangle_count]` (`material_indices_bytes = T * 4`)
-5. `uvs` (when `has_uv == true`): `float32[loop_count * 2]` (`uvs_bytes = L * 8`)
-6. `triangle_loops` (when `has_uv == true`): `uint32[index_count]` (`triangle_loops_bytes = T * 3 * 4`)
+5. `uvs` (when `has_uv == true`): `float32[loop_count * 2]` (`uvs_bytes = L * 8`), storing the active UV layer (`active_uv_layer`).
+6. `triangle_loops` (when `has_uv == true` or any `CORNER`-domain color attribute is present): `uint32[index_count]` (`triangle_loops_bytes = T * 3 * 4`).
+7. `extra_uvs` (optional, `extra_uvs_bytes = (len(uv_layers) - (1 if has_uv else 0)) * L * 8`): contiguous `float32[loop_count * 2]` buffers for each non-active UV layer listed in `mesh.uv_layers` (`[{"name", "active", "active_render"}, ...]`), in order.
+8. `color_attributes` (optional, `color_attributes_bytes = sum(attr.bytes)`): contiguous `float32[count * 4]` RGBA buffers for each layer listed in `mesh.color_attributes` (`[{"name", "domain", "data_type", "bytes", "active", "active_render"}, ...]`), where `count = vertex_count` for `domain == "POINT"` and `count = loop_count` for `domain == "CORNER"`. Both `FLOAT_COLOR` and `BYTE_COLOR` layers are unpacked to `float32` RGBA in `[0, 1]`. Active attribute name is reported in `mesh.active_color_attribute`.
+9. `vertex_weights` (optional, `vertex_weights_bytes = (V + 1) * 4 + N * 4 + N * 2` when `vertex_weight_count == N > 0`, else `0`): sparse CSR layout for vertex group weights (`mesh.vertex_group_names` maps group indices to names):
+   - `offsets`: `uint32[vertex_count + 1]` — vertex `v` owns entries `[offsets[v], offsets[v + 1])`.
+   - `weights`: `float32[N]` — non-zero weights (4-byte aligned right after `offsets`).
+   - `group_indices`: `uint16[N]` — index into `mesh.vertex_group_names` (supports up to 65,535 groups).
+
+Sections 7–9 are strictly trailing and backward-compatible: older clients that only read sections 1–6 continue to work unchanged, and `READY.capabilities` advertises `"mesh_attributes"` when supported.
 
 ## 5. Shared Memory Payload Transport
 

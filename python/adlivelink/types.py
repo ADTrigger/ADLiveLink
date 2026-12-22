@@ -22,15 +22,51 @@ class SessionInfo:
 
 
 @dataclass(slots=True)
+class ColorAttributeData:
+    name: str
+    domain: str           # "POINT" (per-vertex) or "CORNER" (per-loop)
+    data_type: str        # "FLOAT_COLOR" or "BYTE_COLOR"
+    values: np.ndarray    # float32 (V, 4) for POINT, or (L, 4) for CORNER (RGBA)
+    active: bool = False
+    active_render: bool = False
+
+
+@dataclass(slots=True)
+class VertexGroupWeights:
+    group_names: list[str] = field(default_factory=list)
+    offsets: np.ndarray = field(default_factory=lambda: np.empty((0,), dtype=np.uint32))        # uint32 (V+1,)
+    weights: np.ndarray = field(default_factory=lambda: np.empty((0,), dtype=np.float32))       # float32 (N,)
+    group_indices: np.ndarray = field(default_factory=lambda: np.empty((0,), dtype=np.uint16))  # uint16 (N,)
+
+    def vertex_weights(self, vertex_index: int) -> list[tuple[str, float]]:
+        """Return (group_name, weight) pairs for a single vertex."""
+        if vertex_index < 0 or vertex_index + 1 >= len(self.offsets):
+            return []
+        start = int(self.offsets[vertex_index])
+        end = int(self.offsets[vertex_index + 1])
+        names = self.group_names
+        return [
+            (names[int(self.group_indices[i])], float(self.weights[i]))
+            for i in range(start, end)
+            if int(self.group_indices[i]) < len(names)
+        ]
+
+
+@dataclass(slots=True)
 class MeshData:
     mesh_uuid: str
     positions: np.ndarray        # float32 (V, 3)
     normals: np.ndarray          # float32 (V, 3) per-vertex, or (T*3, 3) per-corner when per_corner_normals
     indices: np.ndarray          # uint32  (T, 3)
     material_indices: np.ndarray # int32   (T,)
-    uvs: np.ndarray | None = None            # float32 (L, 2)
+    uvs: np.ndarray | None = None            # float32 (L, 2) active UV layer
     triangle_loops: np.ndarray | None = None # uint32  (T, 3)
     has_uv: bool = False
+    active_uv_layer: str = ""
+    uv_layers: dict[str, np.ndarray] = field(default_factory=dict)  # layer name -> float32 (L, 2)
+    active_color_attribute: str = ""
+    color_attributes: dict[str, ColorAttributeData] = field(default_factory=dict)
+    vertex_weights: VertexGroupWeights = field(default_factory=VertexGroupWeights)
     per_corner_normals: bool = False
     vertex_revision: int = 0
     topology_revision: int = 0

@@ -239,7 +239,7 @@ class LiveLinkRuntime:
                 "control_port": self.control.port,
                 "shared_memory": self.ring.name,
                 "shared_memory_size": self.ring.total_size,
-                "capabilities": ["app_message", "subscriptions"],
+                "capabilities": ["app_message", "subscriptions", "mesh_attributes"],
             }
         )
         self.publish_scene_snapshot()
@@ -487,6 +487,7 @@ class LiveLinkRuntime:
                             in_sculpt_mode=in_sculpt_mode,
                             active_obj=active_obj,
                             materials_changed=materials_changed,
+                            depsgraph=depsgraph,
                         )
                         if status == "empty":
                             self._structure_dirty = True
@@ -641,6 +642,7 @@ class LiveLinkRuntime:
                     mesh_uuid,
                     in_sculpt_mode=in_sculpt_mode,
                     active_obj=active_obj,
+                    depsgraph=depsgraph,
                 )
                 if not ok:
                     empty_meshes.add(mesh_uuid)

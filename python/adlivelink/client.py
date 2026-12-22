@@ -18,6 +18,7 @@ import numpy as np
 from .sessions import discover_sessions
 from .types import (
     AppMessage,
+    ColorAttributeData,
     InstanceData,
     LightData,
     MaterialData,
@@ -27,6 +28,7 @@ from .types import (
     SceneObjectData,
     SceneSnapshot,
     SessionInfo,
+    VertexGroupWeights,
     ViewState,
     WorldData,
     WriteAck,
@@ -1292,10 +1294,14 @@ class LiveLinkClient:
         mi_b = int(mesh_info.get("material_indices_bytes", 0))
         uv_b = int(mesh_info.get("uvs_bytes", 0))
         tl_b = int(mesh_info.get("triangle_loops_bytes", 0))
+        ex_uv_b = int(mesh_info.get("extra_uvs_bytes", 0))
+        col_b = int(mesh_info.get("color_attributes_bytes", 0))
+        vw_b = int(mesh_info.get("vertex_weights_bytes", 0))
+        vw_count = int(mesh_info.get("vertex_weight_count", 0))
 
-        if min(vc, ic, tc, lc, co_b, no_b, id_b, mi_b, uv_b, tl_b) < 0:
+        if min(vc, ic, tc, lc, co_b, no_b, id_b, mi_b, uv_b, tl_b, ex_uv_b, col_b, vw_b, vw_count) < 0:
             return 0
-        total_needed = co_b + no_b + id_b + mi_b + uv_b + tl_b
+        total_needed = co_b + no_b + id_b + mi_b + uv_b + tl_b + ex_uv_b + col_b + vw_b
         if total_needed > len(raw):
             return 0
         if vc and co_b < vc * 12:
@@ -1306,7 +1312,7 @@ class LiveLinkClient:
             return 0
         if has_uv and lc and uv_b and uv_b < lc * 8:
             return 0
-        if has_uv and tc and tl_b and tl_b < tc * 12:
+        if tc and tl_b and tl_b < tc * 12:
             return 0
 
         # Normals are per-vertex (V*3) unless the sender marks them as per-corner
@@ -1331,7 +1337,85 @@ class LiveLinkClient:
         pos += mi_b
         uvs = np.frombuffer(raw[pos:pos + lc * 8], dtype=np.float32).copy().reshape(lc, 2) if (has_uv and lc and uv_b) else None
         pos += uv_b
-        tri_loops = np.frombuffer(raw[pos:pos + tc * 12], dtype=np.uint32).copy().reshape(tc, 3) if (has_uv and tc and tl_b) else None
+        tri_loops = np.frombuffer(raw[pos:pos + tc * 12], dtype=np.uint32).copy().reshape(tc, 3) if (tc and tl_b) else None
+        pos += tl_b
+
+        # Section 7: extra UV layers (non-active layers in uv_layers order)
+        active_uv_layer = str(mesh_info.get("active_uv_layer", ""))
+        uv_layers_dict: dict[str, np.ndarray] = {}
+        uv_layers_meta = mesh_info.get("uv_layers")
+        if isinstance(uv_layers_meta, list) and lc > 0:
+            ex_pos = pos
+            ex_end = pos + ex_uv_b
+            layer_bytes = lc * 8
+            active_used = False
+            for layer_meta in uv_layers_meta:
+                if not isinstance(layer_meta, dict):
+                    continue
+                lname = str(layer_meta.get("name", ""))
+                is_active = bool(layer_meta.get("active", False)) and not active_used
+                if is_active and uvs is not None:
+                    active_used = True
+                    uv_layers_dict[lname] = uvs
+                elif ex_pos + layer_bytes <= ex_end:
+                    uv_layers_dict[lname] = np.frombuffer(raw[ex_pos:ex_pos + layer_bytes], dtype=np.float32).copy().reshape(lc, 2)
+                    ex_pos += layer_bytes
+        elif uvs is not None and active_uv_layer:
+            uv_layers_dict[active_uv_layer] = uvs
+        pos += ex_uv_b
+
+        # Section 8: color attributes (POINT or CORNER RGBA float32)
+        active_color_attribute = str(mesh_info.get("active_color_attribute", ""))
+        color_attrs_dict: dict[str, ColorAttributeData] = {}
+        color_attrs_meta = mesh_info.get("color_attributes")
+        if isinstance(color_attrs_meta, list) and col_b > 0:
+            c_pos = pos
+            c_end = pos + col_b
+            for attr_meta in color_attrs_meta:
+                if not isinstance(attr_meta, dict):
+                    continue
+                cname = str(attr_meta.get("name", ""))
+                domain = str(attr_meta.get("domain", ""))
+                data_type = str(attr_meta.get("data_type", "FLOAT_COLOR"))
+                abyte = int(attr_meta.get("bytes", 0))
+                count = vc if domain == "POINT" else (lc if domain == "CORNER" else 0)
+                needed = count * 16
+                if abyte < 0 or c_pos + abyte > c_end:
+                    break
+                if count > 0 and abyte >= needed:
+                    vals = np.frombuffer(raw[c_pos:c_pos + needed], dtype=np.float32).copy().reshape(count, 4)
+                    color_attrs_dict[cname] = ColorAttributeData(
+                        name=cname,
+                        domain=domain,
+                        data_type=data_type,
+                        values=vals,
+                        active=bool(attr_meta.get("active", False)),
+                        active_render=bool(attr_meta.get("active_render", False)),
+                    )
+                c_pos += abyte
+        pos += col_b
+
+        # Section 9: sparse CSR vertex group weights
+        raw_vg_names = mesh_info.get("vertex_group_names")
+        vg_names = [str(n) for n in raw_vg_names] if isinstance(raw_vg_names, list) else []
+        if vw_b > 0 and vw_count > 0:
+            off_b = (vc + 1) * 4
+            w_b = vw_count * 4
+            gi_b = vw_count * 2
+            if off_b + w_b + gi_b <= vw_b:
+                vw_offsets = np.frombuffer(raw[pos:pos + off_b], dtype=np.uint32).copy()
+                vw_weights = np.frombuffer(raw[pos + off_b:pos + off_b + w_b], dtype=np.float32).copy()
+                vw_indices = np.frombuffer(raw[pos + off_b + w_b:pos + off_b + w_b + gi_b], dtype=np.uint16).copy()
+                vertex_weights = VertexGroupWeights(
+                    group_names=vg_names,
+                    offsets=vw_offsets,
+                    weights=vw_weights,
+                    group_indices=vw_indices,
+                )
+            else:
+                vertex_weights = VertexGroupWeights(group_names=vg_names)
+        else:
+            vertex_weights = VertexGroupWeights(group_names=vg_names)
 
         with self._lock:
             prev = self._scene.meshes.get(mesh_uuid)
@@ -1346,6 +1430,11 @@ class LiveLinkClient:
                 uvs=uvs,
                 triangle_loops=tri_loops,
                 has_uv=has_uv,
+                active_uv_layer=active_uv_layer,
+                uv_layers=uv_layers_dict,
+                active_color_attribute=active_color_attribute,
+                color_attributes=color_attrs_dict,
+                vertex_weights=vertex_weights,
                 per_corner_normals=per_corner_normals,
                 vertex_revision=vrev,
                 topology_revision=trev,

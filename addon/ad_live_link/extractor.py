@@ -93,8 +93,95 @@ def _scratch_array(scratch, key: str, size: int, dtype):
     return np.empty(size, dtype=dtype)
 
 
-def _mesh_binary(mesh, target=None, scratch=None) -> tuple[bytearray | bytes | memoryview, dict]:
-    """Extract vertex coords, normals, pre-triangulated indices, material indices, and active UVs."""
+def _iter_color_attributes(mesh, vertex_count: int, loop_count: int) -> list[tuple[object, str, str, int, bool, bool]]:
+    """Return exportable (attr, name, domain, count, active, active_render) tuples."""
+    color_attrs = getattr(mesh, "color_attributes", None)
+    if not color_attrs:
+        return []
+    active_attr = getattr(color_attrs, "active_color", None)
+    render_index = getattr(color_attrs, "render_color_index", -1)
+    result = []
+    for idx, attr in enumerate(color_attrs):
+        name = getattr(attr, "name", "")
+        if not name or name.startswith("."):
+            continue
+        domain = getattr(attr, "domain", "")
+        data_type = getattr(attr, "data_type", "")
+        if domain not in ("POINT", "CORNER") or data_type not in ("FLOAT_COLOR", "BYTE_COLOR"):
+            continue
+        count = vertex_count if domain == "POINT" else loop_count
+        if count <= 0 or len(attr.data) != count:
+            continue
+        result.append((attr, name, domain, count, attr == active_attr, idx == render_index))
+    return result
+
+
+def _iter_uv_layers(mesh, loop_count: int, triangle_count: int):
+    """Return (active_layer, all_layers_meta, extra_layers) when mesh has valid loops/triangles."""
+    uv_layers = getattr(mesh, "uv_layers", None)
+    if not uv_layers or loop_count <= 0 or triangle_count <= 0:
+        return None, [], []
+    active_layer = uv_layers.active
+    all_meta = []
+    extra_layers = []
+    active_matched = False
+    for layer in uv_layers:
+        is_active = (layer == active_layer) and not active_matched
+        if is_active:
+            active_matched = True
+        else:
+            extra_layers.append(layer)
+        all_meta.append(
+            {
+                "name": str(layer.name),
+                "active": is_active,
+                "active_render": bool(getattr(layer, "active_render", False)),
+            }
+        )
+    if not active_matched:
+        active_layer = None
+    return active_layer, all_meta, extra_layers
+
+
+def extract_vertex_weights(mesh, vertex_group_names: list[str] | None) -> tuple[list[str], bytes, int]:
+    """Pack sparse vertex group weights into CSR bytes: offsets(u32[V+1]) + weights(f32[N]) + group_indices(u16[N])."""
+    names = [str(n) for n in (vertex_group_names or ())]
+    vertex_count = len(mesh.vertices)
+    if not names or vertex_count == 0:
+        return names, b"", 0
+    max_groups = min(len(names), 65535)
+    offsets = array("I", [0]) * (vertex_count + 1)
+    weights = array("f")
+    group_indices = array("H")
+    total = 0
+    for v_idx, v in enumerate(mesh.vertices):
+        for g in v.groups:
+            gi = g.group
+            w = g.weight
+            if 0 <= gi < max_groups and w > 0.0:
+                weights.append(w)
+                group_indices.append(gi)
+                total += 1
+        offsets[v_idx + 1] = total
+    if total == 0:
+        return names, b"", 0
+    return names, offsets.tobytes() + weights.tobytes() + group_indices.tobytes(), total
+
+
+def _read_uv_layer_into(uv_layer, dst) -> None:
+    if hasattr(uv_layer, "uv"):
+        uv_layer.uv.foreach_get("vector", dst)
+    else:
+        uv_layer.data.foreach_get("uv", dst)
+
+
+def _mesh_binary(
+    mesh,
+    target=None,
+    scratch=None,
+    vertex_weights: tuple[list[str], bytes, int] | None = None,
+) -> tuple[bytearray | bytes | memoryview, dict]:
+    """Extract vertex coords, normals, indices, material indices, multi-layer UVs, color attributes, and vertex weights."""
 
     mesh.calc_loop_triangles()
     vertex_count = len(mesh.vertices)
@@ -102,16 +189,26 @@ def _mesh_binary(mesh, target=None, scratch=None) -> tuple[bytearray | bytes | m
     index_count = triangle_count * 3
     loop_count = len(mesh.loops)
 
-    uv_layer = mesh.uv_layers.active if hasattr(mesh, "uv_layers") else None
-    has_uv = uv_layer is not None and loop_count > 0 and triangle_count > 0
+    uv_layer, uv_layers_meta, extra_uv_layers = _iter_uv_layers(mesh, loop_count, triangle_count)
+    has_uv = uv_layer is not None
     per_corner_normals = hasattr(mesh, "corner_normals") and loop_count > 0 and triangle_count > 0
+
+    color_attrs = _iter_color_attributes(mesh, vertex_count, loop_count)
+    has_corner_color = any(domain == "CORNER" for _, _, domain, _, _, _ in color_attrs)
+    need_triangle_loops = (has_uv or has_corner_color) and loop_count > 0 and triangle_count > 0
+
+    vg_names, vw_bytes, vw_count = vertex_weights if vertex_weights is not None else ([], b"", 0)
 
     coordinates_bytes = vertex_count * 12
     normals_bytes = (index_count * 12) if per_corner_normals else (vertex_count * 12)
     indices_bytes = index_count * 4
     material_indices_bytes = triangle_count * 4
     uvs_bytes = (loop_count * 8) if has_uv else 0
-    triangle_loops_bytes = (index_count * 4) if has_uv else 0
+    triangle_loops_bytes = (index_count * 4) if need_triangle_loops else 0
+    extra_uvs_bytes = len(extra_uv_layers) * loop_count * 8
+    color_attributes_bytes = sum(count * 16 for _, _, _, count, _, _ in color_attrs)
+    vertex_weights_bytes = len(vw_bytes)
+
     total_bytes = (
         coordinates_bytes
         + normals_bytes
@@ -119,6 +216,9 @@ def _mesh_binary(mesh, target=None, scratch=None) -> tuple[bytearray | bytes | m
         + material_indices_bytes
         + uvs_bytes
         + triangle_loops_bytes
+        + extra_uvs_bytes
+        + color_attributes_bytes
+        + vertex_weights_bytes
     )
 
     if np is not None:
@@ -153,10 +253,26 @@ def _mesh_binary(mesh, target=None, scratch=None) -> tuple[bytearray | bytes | m
         offset += material_indices_bytes
         if has_uv:
             uvs = np.frombuffer(view[offset:offset + uvs_bytes], dtype=np.float32)
-            uv_layer.uv.foreach_get("vector", uvs)
-            offset += uvs_bytes
+            _read_uv_layer_into(uv_layer, uvs)
+        offset += uvs_bytes
+        if need_triangle_loops:
             tri_loops = np.frombuffer(view[offset:offset + triangle_loops_bytes], dtype=np.uint32)
             mesh.loop_triangles.foreach_get("loops", tri_loops)
+        offset += triangle_loops_bytes
+        if extra_uv_layers:
+            layer_bytes = loop_count * 8
+            for extra_layer in extra_uv_layers:
+                uv_buf = np.frombuffer(view[offset:offset + layer_bytes], dtype=np.float32)
+                _read_uv_layer_into(extra_layer, uv_buf)
+                offset += layer_bytes
+        for attr, _name, _domain, count, _active, _render in color_attrs:
+            attr_bytes = count * 16
+            col_buf = np.frombuffer(view[offset:offset + attr_bytes], dtype=np.float32)
+            attr.data.foreach_get("color", col_buf)
+            offset += attr_bytes
+        if vertex_weights_bytes:
+            view[offset:offset + vertex_weights_bytes] = vw_bytes
+            offset += vertex_weights_bytes
         payload: bytearray | bytes = buffer
     else:
         coordinates = array("f", [0.0]) * (vertex_count * 3)
@@ -187,15 +303,39 @@ def _mesh_binary(mesh, target=None, scratch=None) -> tuple[bytearray | bytes | m
         chunks = [coordinates.tobytes(), normals.tobytes(), indices.tobytes(), mat_indices.tobytes()]
         if has_uv:
             uvs = array("f", [0.0]) * (loop_count * 2)
-            tri_loops = array("I", [0]) * index_count
-            uv_layer.uv.foreach_get("vector", uvs)
-            mesh.loop_triangles.foreach_get("loops", tri_loops)
+            _read_uv_layer_into(uv_layer, uvs)
             chunks.append(uvs.tobytes())
+        if need_triangle_loops:
+            tri_loops = array("I", [0]) * index_count
+            mesh.loop_triangles.foreach_get("loops", tri_loops)
             chunks.append(tri_loops.tobytes())
+        for extra_layer in extra_uv_layers:
+            extra_uvs = array("f", [0.0]) * (loop_count * 2)
+            _read_uv_layer_into(extra_layer, extra_uvs)
+            chunks.append(extra_uvs.tobytes())
+        for attr, _name, _domain, count, _active, _render in color_attrs:
+            col = array("f", [0.0]) * (count * 4)
+            attr.data.foreach_get("color", col)
+            chunks.append(col.tobytes())
+        if vertex_weights_bytes:
+            chunks.append(vw_bytes)
         payload = b"".join(chunks)
         if target is not None:
             memoryview(target)[:len(payload)] = payload
             payload = target
+
+    color_attributes_meta = [
+        {
+            "name": name,
+            "domain": domain,
+            "data_type": str(attr.data_type),
+            "bytes": count * 16,
+            "active": is_active,
+            "active_render": is_render,
+        }
+        for attr, name, domain, count, is_active, is_render in color_attrs
+    ]
+    active_color_name = next((c["name"] for c in color_attributes_meta if c["active"]), "")
 
     metadata = {
         "vertex_count": vertex_count,
@@ -203,6 +343,8 @@ def _mesh_binary(mesh, target=None, scratch=None) -> tuple[bytearray | bytes | m
         "triangle_count": triangle_count,
         "loop_count": loop_count,
         "has_uv": has_uv,
+        "active_uv_layer": str(uv_layer.name) if uv_layer is not None else "",
+        "uv_layers": uv_layers_meta,
         "per_corner_normals": per_corner_normals,
         "coordinates_bytes": coordinates_bytes,
         "normals_bytes": normals_bytes,
@@ -210,12 +352,19 @@ def _mesh_binary(mesh, target=None, scratch=None) -> tuple[bytearray | bytes | m
         "material_indices_bytes": material_indices_bytes,
         "uvs_bytes": uvs_bytes,
         "triangle_loops_bytes": triangle_loops_bytes,
+        "extra_uvs_bytes": extra_uvs_bytes,
+        "active_color_attribute": active_color_name,
+        "color_attributes": color_attributes_meta,
+        "color_attributes_bytes": color_attributes_bytes,
+        "vertex_group_names": vg_names,
+        "vertex_weight_count": vw_count,
+        "vertex_weights_bytes": vertex_weights_bytes,
         "triangulated": True,
     }
     return payload, metadata
 
 
-def mesh_update_byte_size(mesh) -> int:
+def mesh_update_byte_size(mesh, vertex_weights: tuple[list[str], bytes, int] | None = None) -> int:
     """Exact byte size of the payload that ``_mesh_binary`` produces for this mesh."""
 
     mesh.calc_loop_triangles()
@@ -223,15 +372,23 @@ def mesh_update_byte_size(mesh) -> int:
     triangle_count = len(mesh.loop_triangles)
     index_count = triangle_count * 3
     loop_count = len(mesh.loops)
-    has_uv = getattr(mesh, "uv_layers", None) is not None and mesh.uv_layers.active is not None and loop_count > 0 and triangle_count > 0
+    uv_layer, _uv_meta, extra_uv_layers = _iter_uv_layers(mesh, loop_count, triangle_count)
+    has_uv = uv_layer is not None
     per_corner_normals = hasattr(mesh, "corner_normals") and loop_count > 0 and triangle_count > 0
+    color_attrs = _iter_color_attributes(mesh, vertex_count, loop_count)
+    has_corner_color = any(domain == "CORNER" for _, _, domain, _, _, _ in color_attrs)
+    need_triangle_loops = (has_uv or has_corner_color) and loop_count > 0 and triangle_count > 0
+    vw_bytes_len = len(vertex_weights[1]) if vertex_weights is not None else 0
     return (
         vertex_count * 12
         + (index_count * 12 if per_corner_normals else vertex_count * 12)
         + index_count * 4
         + triangle_count * 4
         + (loop_count * 8 if has_uv else 0)
-        + (index_count * 4 if has_uv else 0)
+        + (index_count * 4 if need_triangle_loops else 0)
+        + len(extra_uv_layers) * loop_count * 8
+        + sum(count * 16 for _, _, _, count, _, _ in color_attrs)
+        + vw_bytes_len
     )
 
 
@@ -314,10 +471,21 @@ def object_collection_names(obj) -> list[str]:
     return names
 
 
-def collect_mesh_update(mesh_uuid: str, evaluated_mesh, target=None, scratch=None) -> tuple[dict, bytearray | bytes | memoryview]:
-    """Extract a full triangulated mesh asset with normals, material indices, and UVs."""
+def collect_mesh_update(
+    mesh_uuid: str,
+    evaluated_mesh,
+    target=None,
+    scratch=None,
+    vertex_weights: tuple[list[str], bytes, int] | None = None,
+) -> tuple[dict, bytearray | bytes | memoryview]:
+    """Extract a full triangulated mesh asset with normals, material indices, UVs, colors, and vertex weights."""
 
-    payload, mesh_meta = _mesh_binary(evaluated_mesh, target=target, scratch=scratch)
+    payload, mesh_meta = _mesh_binary(
+        evaluated_mesh,
+        target=target,
+        scratch=scratch,
+        vertex_weights=vertex_weights,
+    )
     metadata = {
         "event": "MESH_UPDATE",
         "mesh_uuid": mesh_uuid,

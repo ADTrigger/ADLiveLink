@@ -55,6 +55,29 @@ struct SessionInfo {
     double started_at = 0.0;
 };
 
+struct UVLayerData {
+    std::string name;
+    bool active = false;
+    bool active_render = false;
+    std::vector<float> uvs; // L * 2 (u, v)
+};
+
+struct ColorAttributeData {
+    std::string name;
+    std::string domain;     // "POINT" (V * 4) or "CORNER" (L * 4)
+    std::string data_type;  // "FLOAT_COLOR" or "BYTE_COLOR"
+    bool active = false;
+    bool active_render = false;
+    std::vector<float> values; // count * 4 (RGBA)
+};
+
+struct VertexGroupWeights {
+    std::vector<std::string> group_names;
+    std::vector<uint32_t> offsets;        // V + 1 (CSR row offsets)
+    std::vector<float> weights;           // N (non-zero weights)
+    std::vector<uint16_t> group_indices;  // N (indices into group_names)
+};
+
 struct MeshData {
     std::string mesh_uuid;
     std::vector<float> positions;        // V * 3 (x, y, z)
@@ -62,9 +85,14 @@ struct MeshData {
     bool per_corner_normals = false;
     std::vector<uint32_t> indices;       // T * 3 (pre-triangulated vertex indices)
     std::vector<int32_t> material_indices; // T (per-triangle material slot index)
-    std::vector<float> uvs;              // L * 2 (u, v) when has_uv == true
-    std::vector<uint32_t> triangle_loops; // T * 3 (loop index per triangle corner) when has_uv == true
+    std::vector<float> uvs;              // L * 2 (u, v) active UV layer when has_uv == true
+    std::vector<uint32_t> triangle_loops; // T * 3 (loop index per triangle corner) when has_uv or CORNER colors
     bool has_uv = false;
+    std::string active_uv_layer;
+    std::vector<UVLayerData> uv_layers;
+    std::string active_color_attribute;
+    std::vector<ColorAttributeData> color_attributes;
+    VertexGroupWeights vertex_weights;
     uint64_t vertex_revision = 0;
     uint64_t topology_revision = 0;
 };
@@ -763,6 +791,8 @@ struct ParsedMessage {
     std::string_view stdout_text;
     std::string_view channel;
     std::string_view payload_json;
+    std::string_view active_uv_layer;
+    std::string_view active_color_attribute;
     bool ok = false;
     Mat4 matrix_world = identity_mat4();
     bool has_matrix = false;
@@ -776,6 +806,22 @@ struct ParsedMessage {
     bool has_capabilities = false;
     std::vector<ModifierData> modifiers;
     bool has_modifiers = false;
+    struct UVLayerMeta {
+        std::string name;
+        bool active = false;
+        bool active_render = false;
+    };
+    struct ColorAttrMeta {
+        std::string name;
+        std::string domain;
+        std::string data_type;
+        size_t bytes = 0;
+        bool active = false;
+        bool active_render = false;
+    };
+    std::vector<UVLayerMeta> uv_layers;
+    std::vector<ColorAttrMeta> color_attributes;
+    std::vector<std::string> vertex_group_names;
     bool is_instance = false;
     bool use_nodes = false;
     bool has_uv = false;
@@ -834,6 +880,10 @@ struct ParsedMessage {
     size_t material_indices_bytes = 0;
     size_t uvs_bytes = 0;
     size_t triangle_loops_bytes = 0;
+    size_t extra_uvs_bytes = 0;
+    size_t color_attributes_bytes = 0;
+    size_t vertex_weight_count = 0;
+    size_t vertex_weights_bytes = 0;
     bool has_shm_region = false;
 };
 
@@ -959,6 +1009,125 @@ inline bool parse_modifiers_array(const char*& p, const char* end, std::vector<M
     return false;
 }
 
+inline bool parse_uv_layers_array(const char*& p, const char* end, std::vector<ParsedMessage::UVLayerMeta>& out) {
+    skip_ws(p, end);
+    if (p >= end || *p != '[') return false;
+    ++p;
+    out.clear();
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end) return false;
+        if (*p == ']') {
+            ++p;
+            return true;
+        }
+        if (*p != '{') {
+            skip_json_value(p, end);
+        } else {
+            ++p;
+            ParsedMessage::UVLayerMeta item;
+            while (p < end) {
+                skip_ws(p, end);
+                if (p >= end) return false;
+                if (*p == '}') {
+                    ++p;
+                    break;
+                }
+                std::string_view key;
+                if (!read_json_string(p, end, key)) return false;
+                skip_ws(p, end);
+                if (p >= end || *p != ':') return false;
+                ++p;
+                skip_ws(p, end);
+                if (p >= end) return false;
+                if (*p == '"') {
+                    std::string_view val;
+                    if (!read_json_string(p, end, val)) return false;
+                    if (key == "name") item.name = json_unescape(val);
+                } else if (*p == 't' || *p == 'f') {
+                    const bool val = (*p == 't');
+                    skip_json_value(p, end);
+                    if (key == "active") item.active = val;
+                    else if (key == "active_render") item.active_render = val;
+                } else {
+                    skip_json_value(p, end);
+                }
+                skip_ws(p, end);
+                if (p < end && *p == ',') ++p;
+            }
+            out.push_back(std::move(item));
+        }
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    return false;
+}
+
+inline bool parse_color_attributes_array(const char*& p, const char* end, std::vector<ParsedMessage::ColorAttrMeta>& out) {
+    skip_ws(p, end);
+    if (p >= end || *p != '[') return false;
+    ++p;
+    out.clear();
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end) return false;
+        if (*p == ']') {
+            ++p;
+            return true;
+        }
+        if (*p != '{') {
+            skip_json_value(p, end);
+        } else {
+            ++p;
+            ParsedMessage::ColorAttrMeta item;
+            while (p < end) {
+                skip_ws(p, end);
+                if (p >= end) return false;
+                if (*p == '}') {
+                    ++p;
+                    break;
+                }
+                std::string_view key;
+                if (!read_json_string(p, end, key)) return false;
+                skip_ws(p, end);
+                if (p >= end || *p != ':') return false;
+                ++p;
+                skip_ws(p, end);
+                if (p >= end) return false;
+                if (*p == '"') {
+                    std::string_view val;
+                    if (!read_json_string(p, end, val)) return false;
+                    if (key == "name") item.name = json_unescape(val);
+                    else if (key == "domain") item.domain = json_unescape(val);
+                    else if (key == "data_type") item.data_type = json_unescape(val);
+                } else if (*p == 't' || *p == 'f') {
+                    const bool val = (*p == 't');
+                    skip_json_value(p, end);
+                    if (key == "active") item.active = val;
+                    else if (key == "active_render") item.active_render = val;
+                } else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) {
+                    char* next = nullptr;
+                    const double num = std::strtod(p, &next);
+                    if (next == p) {
+                        skip_json_value(p, end);
+                    } else {
+                        p = next;
+                        if (key == "bytes" && num >= 0.0) item.bytes = static_cast<size_t>(num);
+                    }
+                } else {
+                    skip_json_value(p, end);
+                }
+                skip_ws(p, end);
+                if (p < end && *p == ',') ++p;
+            }
+            out.push_back(std::move(item));
+        }
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    return false;
+}
+
 inline void parse_json_object(const char*& p, const char* end, ParsedMessage& msg) {
     skip_ws(p, end);
     if (p >= end || *p != '{') return;
@@ -1017,6 +1186,12 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
                 msg.has_capabilities = read_json_string_array(p, end, msg.capabilities);
             } else if (key == "modifiers") {
                 msg.has_modifiers = parse_modifiers_array(p, end, msg.modifiers);
+            } else if (key == "uv_layers") {
+                parse_uv_layers_array(p, end, msg.uv_layers);
+            } else if (key == "color_attributes") {
+                parse_color_attributes_array(p, end, msg.color_attributes);
+            } else if (key == "vertex_group_names") {
+                read_json_string_array(p, end, msg.vertex_group_names);
             } else {
                 skip_json_value(p, end);
             }
@@ -1049,6 +1224,8 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
             else if (key == "error") msg.error = val;
             else if (key == "stdout") msg.stdout_text = val;
             else if (key == "channel") msg.channel = val;
+            else if (key == "active_uv_layer") msg.active_uv_layer = val;
+            else if (key == "active_color_attribute") msg.active_color_attribute = val;
         } else if (*p == 't' || *p == 'f') {
             const bool val = (*p == 't');
             skip_json_value(p, end);
@@ -1109,6 +1286,10 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
                 else if (key == "material_indices_bytes") msg.material_indices_bytes = static_cast<size_t>(num);
                 else if (key == "uvs_bytes") msg.uvs_bytes = static_cast<size_t>(num);
                 else if (key == "triangle_loops_bytes") msg.triangle_loops_bytes = static_cast<size_t>(num);
+                else if (key == "extra_uvs_bytes") msg.extra_uvs_bytes = static_cast<size_t>(num);
+                else if (key == "color_attributes_bytes") msg.color_attributes_bytes = static_cast<size_t>(num);
+                else if (key == "vertex_weight_count") msg.vertex_weight_count = static_cast<size_t>(num);
+                else if (key == "vertex_weights_bytes") msg.vertex_weights_bytes = static_cast<size_t>(num);
             }
         } else {
             skip_json_value(p, end);
@@ -2061,9 +2242,22 @@ private:
 
     bool decode_mesh_update(const detail::ParsedMessage& msg, DecodedMeshUpdate& out) {
         if (msg.mesh_uuid.empty() || !msg.has_shm_region) return false;
-        const size_t total = msg.coordinates_bytes + msg.normals_bytes + msg.indices_bytes +
-                             msg.material_indices_bytes + msg.uvs_bytes + msg.triangle_loops_bytes;
-        if (total > msg.size) return false;
+        size_t total = 0;
+        const size_t sections[] = {
+            msg.coordinates_bytes,
+            msg.normals_bytes,
+            msg.indices_bytes,
+            msg.material_indices_bytes,
+            msg.uvs_bytes,
+            msg.triangle_loops_bytes,
+            msg.extra_uvs_bytes,
+            msg.color_attributes_bytes,
+            msg.vertex_weights_bytes,
+        };
+        for (size_t s : sections) {
+            if (s > msg.size || total > msg.size - s) return false;
+            total += s;
+        }
 
         std::vector<std::byte> raw;
         if (!read_shm_payload(msg, total, raw)) return false;
@@ -2074,6 +2268,8 @@ private:
         MeshData mesh;
         mesh.mesh_uuid = std::string(msg.mesh_uuid);
         mesh.has_uv = msg.has_uv;
+        mesh.active_uv_layer = detail::json_unescape(msg.active_uv_layer);
+        mesh.active_color_attribute = detail::json_unescape(msg.active_color_attribute);
 
         if (msg.coordinates_bytes >= msg.vertex_count * 3 * sizeof(float)) {
             mesh.positions.resize(msg.vertex_count * 3);
@@ -2111,9 +2307,80 @@ private:
         }
         off += msg.uvs_bytes;
 
-        if (msg.has_uv && msg.triangle_loops_bytes >= msg.index_count * sizeof(uint32_t)) {
+        if (msg.index_count > 0 && msg.triangle_loops_bytes >= msg.index_count * sizeof(uint32_t)) {
             mesh.triangle_loops.resize(msg.index_count);
             if (!mesh.triangle_loops.empty()) std::memcpy(mesh.triangle_loops.data(), base + off, msg.index_count * sizeof(uint32_t));
+        }
+        off += msg.triangle_loops_bytes;
+
+        // Section 7: extra UV layers (non-active layers in uv_layers order)
+        if (!msg.uv_layers.empty() && msg.loop_count > 0) {
+            const size_t layer_bytes = msg.loop_count * 2 * sizeof(float);
+            size_t ex_off = off;
+            const size_t ex_end = off + msg.extra_uvs_bytes;
+            bool active_used = false;
+            mesh.uv_layers.reserve(msg.uv_layers.size());
+            for (const auto& meta : msg.uv_layers) {
+                UVLayerData layer;
+                layer.name = meta.name;
+                layer.active = meta.active;
+                layer.active_render = meta.active_render;
+                if (meta.active && !active_used && !mesh.uvs.empty()) {
+                    active_used = true;
+                    layer.uvs = mesh.uvs;
+                    mesh.uv_layers.push_back(std::move(layer));
+                } else if (ex_off + layer_bytes <= ex_end) {
+                    layer.uvs.resize(msg.loop_count * 2);
+                    std::memcpy(layer.uvs.data(), base + ex_off, layer_bytes);
+                    ex_off += layer_bytes;
+                    mesh.uv_layers.push_back(std::move(layer));
+                }
+            }
+        }
+        off += msg.extra_uvs_bytes;
+
+        // Section 8: color attributes (POINT or CORNER RGBA float32)
+        if (!msg.color_attributes.empty() && msg.color_attributes_bytes > 0) {
+            size_t c_off = off;
+            const size_t c_end = off + msg.color_attributes_bytes;
+            mesh.color_attributes.reserve(msg.color_attributes.size());
+            for (const auto& meta : msg.color_attributes) {
+                if (meta.bytes > c_end - c_off) break;
+                const size_t count = (meta.domain == "POINT") ? msg.vertex_count
+                                   : (meta.domain == "CORNER" ? msg.loop_count : 0);
+                const size_t needed = count * 4 * sizeof(float);
+                if (count > 0 && meta.bytes >= needed) {
+                    ColorAttributeData attr;
+                    attr.name = meta.name;
+                    attr.domain = meta.domain;
+                    attr.data_type = meta.data_type;
+                    attr.active = meta.active;
+                    attr.active_render = meta.active_render;
+                    attr.values.resize(count * 4);
+                    std::memcpy(attr.values.data(), base + c_off, needed);
+                    mesh.color_attributes.push_back(std::move(attr));
+                }
+                c_off += meta.bytes;
+            }
+        }
+        off += msg.color_attributes_bytes;
+
+        // Section 9: sparse CSR vertex group weights
+        mesh.vertex_weights.group_names = msg.vertex_group_names;
+        if (msg.vertex_weights_bytes > 0 && msg.vertex_weight_count > 0) {
+            const size_t off_bytes = (msg.vertex_count + 1) * sizeof(uint32_t);
+            const size_t w_bytes = msg.vertex_weight_count * sizeof(float);
+            const size_t gi_bytes = msg.vertex_weight_count * sizeof(uint16_t);
+            if (off_bytes <= msg.vertex_weights_bytes &&
+                w_bytes <= msg.vertex_weights_bytes - off_bytes &&
+                gi_bytes <= msg.vertex_weights_bytes - off_bytes - w_bytes) {
+                mesh.vertex_weights.offsets.resize(msg.vertex_count + 1);
+                mesh.vertex_weights.weights.resize(msg.vertex_weight_count);
+                mesh.vertex_weights.group_indices.resize(msg.vertex_weight_count);
+                std::memcpy(mesh.vertex_weights.offsets.data(), base + off, off_bytes);
+                std::memcpy(mesh.vertex_weights.weights.data(), base + off + off_bytes, w_bytes);
+                std::memcpy(mesh.vertex_weights.group_indices.data(), base + off + off_bytes + w_bytes, gi_bytes);
+            }
         }
 
         out.mesh_uuid = mesh.mesh_uuid;
