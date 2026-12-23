@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import mmap
 import queue
@@ -21,6 +22,28 @@ MAILBOX_HEADER_SIZE = 64
 MAILBOX_RETAIN_TIMEOUT = 10.0
 # Slow-client protection for the control channel: buffers above this size drop the client.
 MAX_OUTGOING_BYTES = 4 * 1024 * 1024
+# Maximum single JSONL line / unterminated incoming buffer size per client.
+MAX_INCOMING_LINE_BYTES = 4 * 1024 * 1024
+# Maximum buffered incoming bytes kept per client while command queue backpressure is active.
+MAX_BACKPRESSURE_BUFFER_BYTES = 256 * 1024
+# Maximum pending entries in the outbound publish queue before dropping transient events.
+MAX_PUBLISH_QUEUE_SIZE = 4096
+# Lifecycle and delete events preserved over transient events when the publish queue is full.
+CRITICAL_PUBLISH_EVENTS: frozenset[str] = frozenset(
+    {
+        "READY",
+        "SCENE_LOADED",
+        "OBJECT_DELETE",
+        "MESH_DELETE",
+        "MATERIAL_DELETE",
+        "LIGHT_DELETE",
+        "ARMATURE_DELETE",
+        "IMAGE_DELETE",
+        "WORLD_CLEARED",
+        "WRITE_ACK",
+        "SUBSCRIPTIONS_ACK",
+    }
+)
 # Brief grace window after TCP accept so clients that immediately send SET_SUBSCRIPTIONS
 # after READY do not trigger a spurious full-scene extraction before their topics arrive.
 HANDSHAKE_GRACE_SECONDS = 0.15
@@ -30,6 +53,7 @@ TOPIC_SCENE_META = "scene_meta"
 TOPIC_RENDER_INSTANCES = "render_instances"
 TOPIC_RENDER_GEOMETRY = "render_geometry"
 TOPIC_VIEWPORT = "viewport"
+TOPIC_UI_CONTEXT = "ui_context"
 TOPIC_ALL = "all"
 
 ALL_TOPICS: frozenset[str] = frozenset(
@@ -39,6 +63,7 @@ ALL_TOPICS: frozenset[str] = frozenset(
         TOPIC_RENDER_INSTANCES,
         TOPIC_RENDER_GEOMETRY,
         TOPIC_VIEWPORT,
+        TOPIC_UI_CONTEXT,
     }
 )
 
@@ -48,6 +73,7 @@ SCENE_TOPICS: frozenset[str] = frozenset(
         TOPIC_RENDER_INSTANCES,
         TOPIC_RENDER_GEOMETRY,
         TOPIC_VIEWPORT,
+        TOPIC_UI_CONTEXT,
     }
 )
 
@@ -67,10 +93,15 @@ EVENT_TOPIC: dict[str, str] = {
     "MATERIAL_DELETE": TOPIC_RENDER_INSTANCES,
     "LIGHT_UPDATE": TOPIC_RENDER_INSTANCES,
     "LIGHT_DELETE": TOPIC_RENDER_INSTANCES,
+    "ARMATURE_UPDATE": TOPIC_RENDER_INSTANCES,
+    "ARMATURE_DELETE": TOPIC_RENDER_INSTANCES,
+    "IMAGE_UPDATE": TOPIC_RENDER_INSTANCES,
+    "IMAGE_DELETE": TOPIC_RENDER_INSTANCES,
     "MESH_UPDATE": TOPIC_RENDER_GEOMETRY,
     "MESH_VERTICES_UPDATE": TOPIC_RENDER_GEOMETRY,
     "MESH_DELETE": TOPIC_RENDER_GEOMETRY,
     "VIEW_UPDATE": TOPIC_VIEWPORT,
+    "UI_CONTEXT_UPDATE": TOPIC_UI_CONTEXT,
 }
 
 
@@ -339,9 +370,8 @@ class SharedMemoryRingBuffer:
     Layout:
       [0..8)   Magic b"ADLLRING"
       [8..16)  uint64 little-endian state = (generation << 32) | write_end
-               Updated BEFORE copying payload bytes so readers can verify after memcpy
-               that the writer has not wrapped around and overwritten their slice.
-      [16..64) Reserved (16-byte aligned header total = 64 bytes)
+      [16..24) uint64 little-endian seqlock (odd while writing, even when idle)
+      [24..64) Reserved (16-byte aligned header total = 64 bytes)
       [64..)   Circular payload data region
 
     Mesh payloads never use the ring (they travel in per-mesh mailboxes, see
@@ -358,8 +388,16 @@ class SharedMemoryRingBuffer:
         self._write_offset = self.HEADER_SIZE
         self._generation = 1
         self._sequence = 0
+        self._write_seq = 0
         self._lock = threading.Lock()
-        struct.pack_into("<8sQ", self._memory.buf, 0, self.HEADER_MAGIC, (self._generation << 32) | self._write_offset)
+        struct.pack_into(
+            "<8sQQ",
+            self._memory.buf,
+            0,
+            self.HEADER_MAGIC,
+            (self._generation << 32) | self._write_offset,
+            0,
+        )
 
     @property
     def name(self) -> str:
@@ -380,11 +418,16 @@ class SharedMemoryRingBuffer:
             new_end = offset + aligned_size
             self._write_offset = new_end
             gen = self._generation
-            # Publish (generation, write_end) BEFORE writing payload bytes so concurrent
-            # readers checking the header AFTER memcpy always detect any wrap-around overwrite.
             state = ((gen & 0xFFFFFFFF) << 32) | (new_end & 0xFFFFFFFF)
+            # Seqlock write: publish odd sequence before updating state/payload,
+            # then publish even sequence once payload bytes are committed.
+            odd_seq = (self._write_seq + 1) & 0xFFFFFFFFFFFFFFFF
+            struct.pack_into("<Q", self._memory.buf, 16, odd_seq)
             struct.pack_into("<Q", self._memory.buf, 8, state)
             self._memory.buf[offset:offset + size] = payload
+            even_seq = (odd_seq + 1) & 0xFFFFFFFFFFFFFFFF
+            self._write_seq = even_seq
+            struct.pack_into("<Q", self._memory.buf, 16, even_seq)
         return {"slot": slot, "offset": offset, "size": size, "generation": gen}
 
     def close(self) -> None:
@@ -411,14 +454,22 @@ class ControlChannel:
         self._active_topics: frozenset[str] = frozenset()
         self._client_version = 0
         self._next_client_id = 1
-        self._messages = queue.Queue()
+        self._messages: deque = deque()
         self._coalesced_messages = {}
         self._coalesced_pending = set()
+        self._dropped_messages = 0
+        self._last_publish_drop_log_time = 0.0
         self._commands = queue.Queue(maxsize=512)
+        self._commands_backpressured = False
+        self._dropped_commands = 0
+        self._last_drop_log_time = 0.0
         self._disconnected_clients = queue.Queue()
         self._client_events = queue.Queue()
         self._latest_ready = None
         self._stop = threading.Event()
+        self._stop_timed_out = False
+        self._resources_closed = False
+        self._close_ring_on_cleanup = False
         self._thread = None
         self._lock = threading.Lock()
         self._selector = selectors.DefaultSelector()
@@ -467,13 +518,43 @@ class ControlChannel:
         self._thread = threading.Thread(target=self._run, name="live-link-control", daemon=True)
         self._thread.start()
 
+    def _record_dropped_message_locked(self, event_name: str) -> tuple[bool, int]:
+        self._dropped_messages += 1
+        dropped = self._dropped_messages
+        now = time.monotonic()
+        should_log = (now - self._last_publish_drop_log_time) >= 5.0
+        if should_log:
+            self._last_publish_drop_log_time = now
+        return should_log, dropped
+
+    def _evict_non_critical_locked(self) -> str | None:
+        for idx, queued in enumerate(self._messages):
+            if isinstance(queued, tuple):
+                queued_event = str(queued[0])
+                if queued_event not in CRITICAL_PUBLISH_EVENTS:
+                    del self._messages[idx]
+                    self._coalesced_messages.pop(queued, None)
+                    self._coalesced_pending.discard(queued)
+                    return queued_event
+            elif isinstance(queued, dict):
+                queued_event = str(queued.get("event") or "")
+                if queued_event not in CRITICAL_PUBLISH_EVENTS:
+                    del self._messages[idx]
+                    return queued_event
+            else:
+                del self._messages[idx]
+                return ""
+        return None
+
     def publish(self, metadata: dict, payload: bytes = b"", *, coalesce_key: tuple | None = None) -> None:
+        if self._stop.is_set():
+            return
         message = dict(metadata)
         if payload:
             message["_payload"] = payload
         if message.get("event") == "READY":
             self._latest_ready = message
-        event = message.get("event")
+        event = str(message.get("event") or "")
         key = coalesce_key
         if key is None:
             coalesce_id = (
@@ -497,25 +578,62 @@ class ControlChannel:
                 "VIEW_UPDATE",
             } and (coalesce_id or event in {"VIEW_UPDATE", "SCENE_UPDATE"}):
                 key = (event, coalesce_id or "")
-        if key is not None:
-            with self._lock:
+        log_drop: tuple[str, int] | None = None
+        should_wake = False
+        with self._lock:
+            if key is not None:
                 self._coalesced_messages[key] = message
                 if key in self._coalesced_pending:
                     return
-                self._coalesced_pending.add(key)
-            try:
-                self._messages.put_nowait(key)
-            except queue.Full:
-                with self._lock:
-                    self._coalesced_pending.discard(key)
-                raise RuntimeError("Live Link control queue is full")
+                if len(self._messages) >= MAX_PUBLISH_QUEUE_SIZE:
+                    if event in CRITICAL_PUBLISH_EVENTS:
+                        evicted = self._evict_non_critical_locked()
+                        if evicted is not None:
+                            should_log, dropped = self._record_dropped_message_locked(evicted)
+                            if should_log:
+                                log_drop = (evicted, dropped)
+                            self._coalesced_pending.add(key)
+                            self._messages.append(key)
+                            should_wake = True
+                        else:
+                            # All queued items are critical; still keep critical event over hard cap.
+                            self._coalesced_pending.add(key)
+                            self._messages.append(key)
+                            should_wake = True
+                    else:
+                        self._coalesced_messages.pop(key, None)
+                        should_log, dropped = self._record_dropped_message_locked(event)
+                        if should_log:
+                            log_drop = (event, dropped)
+                else:
+                    self._coalesced_pending.add(key)
+                    self._messages.append(key)
+                    should_wake = True
+            else:
+                if len(self._messages) >= MAX_PUBLISH_QUEUE_SIZE:
+                    if event in CRITICAL_PUBLISH_EVENTS:
+                        evicted = self._evict_non_critical_locked()
+                        if evicted is not None:
+                            should_log, dropped = self._record_dropped_message_locked(evicted)
+                            if should_log:
+                                log_drop = (evicted, dropped)
+                        self._messages.append(message)
+                        should_wake = True
+                    else:
+                        should_log, dropped = self._record_dropped_message_locked(event)
+                        if should_log:
+                            log_drop = (event, dropped)
+                else:
+                    self._messages.append(message)
+                    should_wake = True
+        if log_drop is not None:
+            dropped_event, total_dropped = log_drop
+            print(
+                f"Live Link publish queue overflow: dropped transient event '{dropped_event}' "
+                f"(total dropped: {total_dropped})"
+            )
+        if should_wake:
             self._wake()
-            return
-        try:
-            self._messages.put_nowait(message)
-        except queue.Full:
-            raise RuntimeError("Live Link control queue is full")
-        self._wake()
 
     def broadcast(self, message: dict, payload: bytes = b"", *, coalesce_key: tuple | None = None) -> None:
         """Broadcast a control event to all connected clients, with an optional coalescing key."""
@@ -540,34 +658,42 @@ class ControlChannel:
     def _run(self) -> None:
         """Single-threaded selector loop: accept, read commands, flush outbound buffers."""
 
-        while not self._stop.is_set():
-            try:
-                events = self._selector.select(timeout=0.05)
-            except (OSError, ValueError):
-                # A socket may have been closed while selecting; prune and continue.
-                self._prune_closed_clients()
-                continue
-            try:
-                with self._lock:
-                    overloaded = tuple(self._overloaded)
-                for client in overloaded:
-                    self._remove_client(client)
-                for key, mask in events:
-                    kind = key.data
-                    if kind == "wake":
-                        self._drain_wake()
-                        self._send_pending()
-                        self._refresh_write_interests()
-                    elif kind == "accept":
-                        self._accept_clients()
-                        self._refresh_write_interests()
-                    else:
-                        if mask & selectors.EVENT_READ:
-                            self._read_client_commands(key.fileobj)
-                        if mask & selectors.EVENT_WRITE:
-                            self._pump_client(key.fileobj)
-            except Exception as exc:
-                print(f"Live Link control loop error: {exc}")
+        try:
+            while not self._stop.is_set():
+                try:
+                    events = self._selector.select(timeout=0.05)
+                except (OSError, ValueError):
+                    # A socket may have been closed while selecting; prune and continue.
+                    self._prune_closed_clients()
+                    continue
+                try:
+                    with self._lock:
+                        overloaded = tuple(self._overloaded)
+                    for client in overloaded:
+                        self._remove_client(client)
+                    if self._commands_backpressured and not self._commands.full():
+                        self._drain_backpressured_commands()
+                        self._refresh_client_interests()
+                    for key, mask in events:
+                        kind = key.data
+                        if kind == "wake":
+                            self._drain_wake()
+                            if self._commands_backpressured and not self._commands.full():
+                                self._drain_backpressured_commands()
+                            self._send_pending()
+                            self._refresh_client_interests()
+                        elif kind == "accept":
+                            self._accept_clients()
+                            self._refresh_client_interests()
+                        else:
+                            if mask & selectors.EVENT_READ:
+                                self._read_client_commands(key.fileobj)
+                            if mask & selectors.EVENT_WRITE:
+                                self._pump_client(key.fileobj)
+                except Exception as exc:
+                    print(f"Live Link control loop error: {exc}")
+        finally:
+            self._cleanup_resources()
 
     def _process_overloaded(self) -> None:
         for client in tuple(self._overloaded):
@@ -655,11 +781,27 @@ class ControlChannel:
 
     def _sync_client_interest(self, client) -> None:
         with self._lock:
+            if client not in self._clients:
+                return
             has_data = bool(self._outgoing.get(client))
-        wanted = selectors.EVENT_READ | (selectors.EVENT_WRITE if has_data else 0)
+            paused = self._commands_backpressured
+        wanted = (0 if paused else selectors.EVENT_READ) | (selectors.EVENT_WRITE if has_data else 0)
         try:
             key = self._selector.get_key(client)
         except (KeyError, ValueError):
+            key = None
+        if wanted == 0:
+            if key is not None:
+                try:
+                    self._selector.unregister(client)
+                except (KeyError, ValueError, OSError):
+                    pass
+            return
+        if key is None:
+            try:
+                self._selector.register(client, wanted, "client")
+            except (KeyError, ValueError, OSError):
+                pass
             return
         if key.events == wanted:
             return
@@ -668,11 +810,14 @@ class ControlChannel:
         except (KeyError, ValueError, OSError):
             pass
 
-    def _refresh_write_interests(self) -> None:
+    def _refresh_client_interests(self) -> None:
         with self._lock:
             clients = tuple(self._clients)
         for client in clients:
             self._sync_client_interest(client)
+
+    def _refresh_write_interests(self) -> None:
+        self._refresh_client_interests()
 
     def _pump_client(self, client) -> None:
         with self._lock:
@@ -853,7 +998,7 @@ class ControlChannel:
             )
 
     def send_to_client(self, client, message: dict, payload: bytes = b"") -> bool:
-        if client is None:
+        if client is None or self._stop.is_set():
             return False
         if isinstance(client, int):
             target_id = client
@@ -899,26 +1044,94 @@ class ControlChannel:
                 break
         return disconnected
 
-    def _read_client_commands(self, client) -> None:
+    @property
+    def dropped_commands(self) -> int:
+        with self._lock:
+            return self._dropped_commands
+
+    @property
+    def dropped_messages(self) -> int:
+        with self._lock:
+            return self._dropped_messages
+
+    @property
+    def stop_timed_out(self) -> bool:
+        with self._lock:
+            return self._stop_timed_out
+
+    def _reject_overflow_command(self, client, command) -> None:
+        with self._lock:
+            self._dropped_commands += 1
+            dropped = self._dropped_commands
+            now = time.monotonic()
+            should_log = (now - self._last_drop_log_time) >= 5.0
+            if should_log:
+                self._last_drop_log_time = now
+        if should_log:
+            event_name = command.get("event", "") if isinstance(command, dict) else ""
+            print(
+                f"Live Link control command queue overflow: rejected command '{event_name}' "
+                f"(total dropped: {dropped})"
+            )
+        if isinstance(command, dict):
+            ack = {
+                "event": "WRITE_ACK",
+                "command": str(command.get("event") or ""),
+                "ok": False,
+                "uuid": "",
+                "error": "Live Link control command queue is full",
+            }
+            if command.get("request_id") is not None:
+                ack["request_id"] = str(command["request_id"])
+            self.send_to_client(client, ack)
+
+    def _reject_oversized_client(self, client, size: int) -> None:
+        print(
+            f"Live Link disconnecting client: incoming JSONL line exceeded "
+            f"{MAX_INCOMING_LINE_BYTES} bytes ({size} bytes)"
+        )
+        error_payload = self._encode_message(
+            {
+                "event": "WRITE_ACK",
+                "command": "",
+                "ok": False,
+                "uuid": "",
+                "error": f"Incoming JSONL line exceeded maximum length ({MAX_INCOMING_LINE_BYTES} bytes)",
+            }
+        )
         try:
-            chunk = client.recv(65536)
-        except BlockingIOError:
-            return
+            client.sendall(error_payload)
         except OSError:
-            self._remove_client(client)
-            return
-        if not chunk:
-            self._remove_client(client)
-            return
+            pass
+        self._remove_client(client)
+
+    def _process_client_buffer(self, client) -> None:
         with self._lock:
             if client not in self._client_buffers:
                 return
-            info = self._client_info.get(client)
-            client_id = int(info["client_id"]) if info and "client_id" in info else 0
-            buffer = self._client_buffers.get(client, b"") + chunk
-            raw_lines = buffer.split(b"\n")
-            self._client_buffers[client] = raw_lines.pop()
-        for raw_line in raw_lines:
+            buffer = self._client_buffers.get(client, b"")
+            if b"\n" not in buffer:
+                if len(buffer) > MAX_INCOMING_LINE_BYTES:
+                    oversized = len(buffer)
+                else:
+                    return
+            else:
+                oversized = 0
+                info = self._client_info.get(client)
+                client_id = int(info["client_id"]) if info and "client_id" in info else 0
+                raw_lines = buffer.split(b"\n")
+                tail = raw_lines.pop()
+                self._client_buffers[client] = tail
+        if oversized:
+            self._reject_oversized_client(client, oversized)
+            return
+        if len(tail) > MAX_INCOMING_LINE_BYTES:
+            self._reject_oversized_client(client, len(tail))
+            return
+        for idx, raw_line in enumerate(raw_lines):
+            if len(raw_line) > MAX_INCOMING_LINE_BYTES:
+                self._reject_oversized_client(client, len(raw_line))
+                return
             if not raw_line.strip():
                 continue
             try:
@@ -931,18 +1144,68 @@ class ControlChannel:
             try:
                 self._commands.put_nowait((client, command))
             except queue.Full:
-                if isinstance(command, dict) and (command.get("request_id") is not None or command.get("ack", False)):
-                    ack = {
-                        "event": "WRITE_ACK",
-                        "command": str(command.get("event") or ""),
-                        "ok": False,
-                        "uuid": "",
-                        "error": "Live Link control command queue is full",
-                    }
-                    if command.get("request_id") is not None:
-                        ack["request_id"] = str(command["request_id"])
-                    self.send_to_client(client, ack)
-                continue
+                remaining_lines = raw_lines[idx:]
+                remaining_bytes = b"\n".join(remaining_lines) + b"\n" + tail
+                if len(remaining_bytes) <= MAX_BACKPRESSURE_BUFFER_BYTES:
+                    with self._lock:
+                        if client in self._client_buffers:
+                            self._client_buffers[client] = remaining_bytes
+                        self._commands_backpressured = True
+                    self._refresh_client_interests()
+                    return
+                self._reject_overflow_command(client, command)
+                for overflow_line in remaining_lines[1:]:
+                    if not overflow_line.strip():
+                        continue
+                    try:
+                        overflow_cmd = json.loads(overflow_line.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    self._reject_overflow_command(client, overflow_cmd)
+                return
+
+    def _drain_backpressured_commands(self) -> None:
+        with self._lock:
+            clients = tuple(self._clients)
+        for client in clients:
+            if self._commands.full():
+                return
+            self._process_client_buffer(client)
+        if not self._commands.full():
+            with self._lock:
+                still_buffered = any(b"\n" in buf for buf in self._client_buffers.values())
+                if not still_buffered:
+                    self._commands_backpressured = False
+
+    def _read_client_commands(self, client) -> None:
+        if self._commands.full():
+            with self._lock:
+                self._commands_backpressured = True
+            self._refresh_client_interests()
+            return
+        try:
+            chunk = client.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._remove_client(client)
+            return
+        if not chunk:
+            self._remove_client(client)
+            return
+        oversized = 0
+        with self._lock:
+            if client not in self._client_buffers:
+                return
+            updated = self._client_buffers.get(client, b"") + chunk
+            if b"\n" not in updated and len(updated) > MAX_INCOMING_LINE_BYTES:
+                oversized = len(updated)
+            else:
+                self._client_buffers[client] = updated
+        if oversized:
+            self._reject_oversized_client(client, oversized)
+            return
+        self._process_client_buffer(client)
 
     def next_command(self):
         _client, command = self.next_command_with_client()
@@ -950,36 +1213,36 @@ class ControlChannel:
 
     def next_command_with_client(self):
         try:
-            return self._commands.get_nowait()
+            item = self._commands.get_nowait()
         except queue.Empty:
             return None, None
+        if self._commands_backpressured and not self._commands.full():
+            self._wake()
+        return item
 
     def _send_pending(self) -> None:
         pending = []
-        while len(pending) < 256:
-            try:
-                pending.append(self._messages.get_nowait())
-            except queue.Empty:
-                break
-        if not pending:
-            return
-
         with self._lock:
+            while len(pending) < 256 and self._messages:
+                pending.append(self._messages.popleft())
+            if not pending:
+                return
             client_entries = tuple(
                 (client, self._client_topics.get(client, ALL_TOPICS))
                 for client in self._clients
             )
             active_topics = self._active_topics
-        if not client_entries:
-            for item in pending:
-                if isinstance(item, tuple):
-                    with self._lock:
+            if not client_entries:
+                for item in pending:
+                    if isinstance(item, tuple):
                         self._coalesced_messages.pop(item, None)
                         self._coalesced_pending.discard(item)
-            return
+                return
 
         tagged_chunks: list[tuple[str | None, bytes]] = []
         for item in pending:
+            if self._stop.is_set():
+                break
             if isinstance(item, tuple):
                 with self._lock:
                     message = self._coalesced_messages.pop(item, None)
@@ -1013,7 +1276,9 @@ class ControlChannel:
                     continue
             tagged_chunks.append((topic, self._encode_message(message)))
         self._flush_batch(tagged_chunks, client_entries)
-        if not self._messages.empty():
+        with self._lock:
+            has_more = bool(self._messages)
+        if has_more:
             self._wake()
 
     def _flush_batch(self, tagged_chunks: list[tuple[str | None, bytes]], client_entries) -> None:
@@ -1029,15 +1294,11 @@ class ControlChannel:
             for client in group_clients:
                 self._queue_to_client(client, batch)
 
-    def stop(self) -> None:
-        self._stop.set()
-        self._wake()
-        thread = self._thread
-        self._thread = None
-        if thread is not None:
-            thread.join(timeout=2.0)
-        thread_stopped = (thread is None) or (not thread.is_alive())
+    def _cleanup_resources(self) -> None:
         with self._lock:
+            if self._resources_closed:
+                return
+            self._resources_closed = True
             clients = tuple(self._clients)
             self._clients.clear()
             self._client_buffers.clear()
@@ -1047,31 +1308,80 @@ class ControlChannel:
             self._active_topics = frozenset()
             self._outgoing.clear()
             self._overloaded.clear()
+            self._commands_backpressured = False
             self._client_version += 1
+            server = self._server
+            self._server = None
+            close_ring = self._close_ring_on_cleanup
         for client in clients:
-            if thread_stopped:
-                try:
-                    self._selector.unregister(client)
-                except (KeyError, ValueError, OSError):
-                    pass
+            try:
+                self._selector.unregister(client)
+            except (KeyError, ValueError, OSError):
+                pass
             try:
                 client.close()
             except OSError:
                 pass
-        if self._server is not None:
+        if server is not None:
             try:
-                self._server.close()
+                self._selector.unregister(server)
+            except (KeyError, ValueError, OSError):
+                pass
+            try:
+                server.close()
             except OSError:
                 pass
-            self._server = None
-        if thread_stopped:
-            for sock in (self._wake_r, self._wake_w):
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+        for sock in (self._wake_r, self._wake_w):
             try:
-                self._selector.close()
+                self._selector.unregister(sock)
+            except (KeyError, ValueError, OSError):
+                pass
+            try:
+                sock.close()
             except OSError:
                 pass
+        try:
+            self._selector.close()
+        except OSError:
+            pass
         self.mailboxes.close()
+        if close_ring:
+            try:
+                self.ring.close()
+            except OSError:
+                pass
+
+    def defer_ring_close(self) -> None:
+        """Close the shared memory ring once the control thread has finished cleanup."""
+        close_now = False
+        with self._lock:
+            if self._resources_closed:
+                close_now = True
+            else:
+                self._close_ring_on_cleanup = True
+        if close_now:
+            try:
+                self.ring.close()
+            except OSError:
+                pass
+
+    def stop(self, timeout: float = 2.0) -> bool:
+        self._stop.set()
+        self._wake()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+        thread_stopped = (thread is None) or (not thread.is_alive())
+        if not thread_stopped:
+            with self._lock:
+                self._stop_timed_out = True
+            print(
+                f"Live Link warning: control thread did not stop within {timeout:.1f}s; "
+                "deferring socket, selector, and mailbox cleanup until thread exit."
+            )
+            return False
+        self._thread = None
+        with self._lock:
+            self._stop_timed_out = False
+        self._cleanup_resources()
+        return True

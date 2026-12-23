@@ -1212,6 +1212,74 @@ def apply_exec_python(command: dict, shm_cache: IncomingSharedMemoryCache, scene
     return True, "", _jsonable(env.get("result")), out.getvalue()
 
 
+def apply_read_image_pixels(command: dict, control) -> tuple[bool, str, str, dict | None]:
+    """Read image pixels (rgba8 / rgba32f) or packed raw file bytes on demand."""
+
+    image_uuid = str(command.get("image_uuid") or command.get("uuid") or "")
+    image_name = command.get("image_name") or command.get("target_name")
+    image = _find_in_collection(bpy.data.images, image_uuid) if image_uuid else None
+    if image is None and image_name:
+        image = bpy.data.images.get(str(image_name))
+    if image is None:
+        return False, f"Image not found: {image_uuid or image_name}", image_uuid, None
+
+    image_uuid = ensure_uuid(image)
+    mode = str(command.get("mode") or command.get("format") or "rgba8").lower()
+    inline_b64 = bool(command.get("inline_base64", False))
+    size = getattr(image, "size", (0, 0))
+    width = int(size[0]) if len(size) >= 1 else 0
+    height = int(size[1]) if len(size) >= 2 else 0
+    channels = int(getattr(image, "channels", 4) or 4)
+    cs = getattr(image, "colorspace_settings", None)
+    colorspace = str(getattr(cs, "name", "") or "") if cs is not None else ""
+
+    try:
+        if mode == "packed":
+            packed = getattr(image, "packed_file", None)
+            if packed is None:
+                return False, f"Image '{image.name}' is not packed", image_uuid, None
+            raw_bytes = bytes(packed.data)
+        elif mode in {"rgba8", "rgba32f"}:
+            pixel_count = width * height * 4
+            if pixel_count <= 0:
+                raw_bytes = b""
+            elif np is not None:
+                buf = np.empty(pixel_count, dtype=np.float32)
+                image.pixels.foreach_get(buf)
+                if mode == "rgba8":
+                    raw_bytes = np.clip(buf * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8).tobytes()
+                else:
+                    raw_bytes = buf.tobytes()
+            else:
+                buf = array("f", [0.0]) * pixel_count
+                image.pixels.foreach_get(buf)
+                if mode == "rgba8":
+                    raw_bytes = bytes(max(0, min(255, int(v * 255.0 + 0.5))) for v in buf)
+                else:
+                    raw_bytes = buf.tobytes()
+        else:
+            return False, f"Unsupported READ_IMAGE_PIXELS mode: {mode} (use rgba8, rgba32f, or packed)", image_uuid, None
+    except Exception as exc:
+        return False, f"Failed to read image '{image.name}': {type(exc).__name__}: {exc}", image_uuid, None
+
+    result: dict = {
+        "image_uuid": image_uuid,
+        "name": str(image.name),
+        "width": width,
+        "height": height,
+        "channels": 4 if mode in {"rgba8", "rgba32f"} else channels,
+        "format": mode,
+        "colorspace": colorspace,
+        "file_format": str(getattr(image, "file_format", "") or ""),
+        "size": len(raw_bytes),
+    }
+    if inline_b64:
+        result["data_b64"] = base64.b64encode(raw_bytes).decode("ascii")
+    elif raw_bytes and control is not None:
+        result["shared_memory"] = control.mailboxes.write(f"image:{image_uuid}", raw_bytes)
+    return True, "", image_uuid, result
+
+
 def _find_modifier(obj, command: dict):
     modifiers = getattr(obj, "modifiers", None)
     if modifiers is None:

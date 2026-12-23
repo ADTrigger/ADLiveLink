@@ -15,19 +15,26 @@ from uuid import uuid4
 
 import numpy as np
 
+import base64
 from .sessions import discover_sessions
 from .types import (
     AppMessage,
+    ArmatureData,
+    BoneData,
     ColorAttributeData,
+    ImageData,
     InstanceData,
     LightData,
     MaterialData,
+    MaterialTextureRef,
     MeshData,
     ModifierData,
+    NodeEditorContext,
     SceneInfo,
     SceneObjectData,
     SceneSnapshot,
     SessionInfo,
+    UIContextData,
     VertexGroupWeights,
     ViewState,
     WorldData,
@@ -46,6 +53,7 @@ TOPIC_SCENE_META = "scene_meta"
 TOPIC_RENDER_INSTANCES = "render_instances"
 TOPIC_RENDER_GEOMETRY = "render_geometry"
 TOPIC_VIEWPORT = "viewport"
+TOPIC_UI_CONTEXT = "ui_context"
 TOPIC_ALL = "all"
 
 ALL_TOPICS: frozenset[str] = frozenset(
@@ -55,6 +63,7 @@ ALL_TOPICS: frozenset[str] = frozenset(
         TOPIC_RENDER_INSTANCES,
         TOPIC_RENDER_GEOMETRY,
         TOPIC_VIEWPORT,
+        TOPIC_UI_CONTEXT,
     }
 )
 
@@ -64,6 +73,7 @@ SCENE_TOPICS: frozenset[str] = frozenset(
         TOPIC_RENDER_INSTANCES,
         TOPIC_RENDER_GEOMETRY,
         TOPIC_VIEWPORT,
+        TOPIC_UI_CONTEXT,
     }
 )
 
@@ -81,12 +91,17 @@ _EVENT_TOPIC: dict[str, str] = {
     "SCENE_OBJECT_UPDATE": TOPIC_RENDER_INSTANCES,
     "MATERIAL_UPDATE": TOPIC_RENDER_INSTANCES,
     "MATERIAL_DELETE": TOPIC_RENDER_INSTANCES,
+    "IMAGE_UPDATE": TOPIC_RENDER_INSTANCES,
+    "IMAGE_DELETE": TOPIC_RENDER_INSTANCES,
     "LIGHT_UPDATE": TOPIC_RENDER_INSTANCES,
     "LIGHT_DELETE": TOPIC_RENDER_INSTANCES,
+    "ARMATURE_UPDATE": TOPIC_RENDER_INSTANCES,
+    "ARMATURE_DELETE": TOPIC_RENDER_INSTANCES,
     "MESH_UPDATE": TOPIC_RENDER_GEOMETRY,
     "MESH_VERTICES_UPDATE": TOPIC_RENDER_GEOMETRY,
     "MESH_DELETE": TOPIC_RENDER_GEOMETRY,
     "VIEW_UPDATE": TOPIC_VIEWPORT,
+    "UI_CONTEXT_UPDATE": TOPIC_UI_CONTEXT,
 }
 
 
@@ -477,6 +492,60 @@ class LiveLinkClient:
         if request_id is not None:
             cmd["request_id"] = str(request_id)
         return self._send_command(cmd)
+
+    def read_image_pixels(
+        self,
+        image_uuid: str = "",
+        *,
+        image_name: str | None = None,
+        mode: str = "rgba8",
+        inline_base64: bool = False,
+        timeout: float = 10.0,
+    ) -> tuple[np.ndarray | bytes | None, dict[str, Any]]:
+        """Request image pixels ('rgba8' -> uint8(H,W,4), 'rgba32f' -> float32(H,W,4), or 'packed' -> bytes)."""
+
+        rid = str(uuid4())
+        cmd: dict[str, Any] = {
+            "event": "READ_IMAGE_PIXELS",
+            "mode": mode,
+            "inline_base64": bool(inline_base64),
+            "request_id": rid,
+        }
+        if image_uuid:
+            cmd["image_uuid"] = image_uuid
+        if image_name is not None:
+            cmd["image_name"] = image_name
+        if not self._send_command(cmd):
+            return None, {"error": "Not connected"}
+        ack = self.wait_for_ack(rid, timeout=timeout)
+        if ack is None:
+            return None, {"error": "Timed out waiting for READ_IMAGE_PIXELS ack"}
+        if not ack.ok or not isinstance(ack.result, dict):
+            return None, {"error": ack.error or "READ_IMAGE_PIXELS failed"}
+
+        meta = dict(ack.result)
+        size = int(meta.get("size", 0))
+        if size == 0:
+            raw = b""
+        elif "data_b64" in meta:
+            raw = base64.b64decode(meta["data_b64"])
+        elif isinstance(meta.get("shared_memory"), dict):
+            raw_slice = self._read_shm_slice(meta["shared_memory"], size)
+            if raw_slice is None:
+                return None, {"error": "Failed to read image payload from shared memory"}
+            raw = bytes(raw_slice)
+        else:
+            return None, {"error": "Missing image payload in READ_IMAGE_PIXELS response"}
+
+        if mode == "packed":
+            return raw, meta
+        w = int(meta.get("width", 0))
+        h = int(meta.get("height", 0))
+        if w <= 0 or h <= 0:
+            return np.empty((0, 0, 4), dtype=np.uint8 if mode == "rgba8" else np.float32), meta
+        dtype = np.uint8 if mode == "rgba8" else np.float32
+        arr = np.frombuffer(raw, dtype=dtype).copy().reshape(h, w, 4)
+        return arr, meta
 
     def exec_python(
         self,
@@ -1253,20 +1322,38 @@ class LiveLinkClient:
 
         if self._shm is None or offset + size > (self._shm_size or SHARED_MEMORY_SIZE):
             return None
-        data = bytes(memoryview(self._shm)[offset:offset + size])
         msg_gen = shm_info.get("generation")
-        if msg_gen is not None and self._shm[:8] == b"ADLLRING":
-            state = struct.unpack_from("<Q", self._shm, 8)[0]
-            cur_gen = (state >> 32) & 0xFFFFFFFF
-            cur_end = state & 0xFFFFFFFF
-            msg_gen_u32 = int(msg_gen) & 0xFFFFFFFF
+        if msg_gen is None or self._shm[:8] != b"ADLLRING":
+            return bytes(memoryview(self._shm)[offset:offset + size])
+        msg_gen_u32 = int(msg_gen) & 0xFFFFFFFF
+        for _attempt in range(16):
+            state_before, seq_before = struct.unpack_from("<QQ", self._shm, 8)
+            if seq_before & 1:
+                time.sleep(0.001)
+                continue
+            cur_gen = (state_before >> 32) & 0xFFFFFFFF
+            cur_end = state_before & 0xFFFFFFFF
             safe = (cur_gen == msg_gen_u32) or (
                 cur_gen == ((msg_gen_u32 + 1) & 0xFFFFFFFF) and cur_end <= offset
             )
             if not safe:
                 self._request_slice_recovery()
                 return None
-        return data
+            data = bytes(memoryview(self._shm)[offset:offset + size])
+            state_after, seq_after = struct.unpack_from("<QQ", self._shm, 8)
+            if seq_after == seq_before and state_after == state_before:
+                return data
+            after_gen = (state_after >> 32) & 0xFFFFFFFF
+            after_end = state_after & 0xFFFFFFFF
+            after_safe = (after_gen == msg_gen_u32) or (
+                after_gen == ((msg_gen_u32 + 1) & 0xFFFFFFFF) and after_end <= offset
+            )
+            if not after_safe:
+                self._request_slice_recovery()
+                return None
+            time.sleep(0.001)
+        self._request_slice_recovery()
+        return None
 
     def _apply_mesh_update(self, msg: dict) -> int:
         shm_info = msg.get("shared_memory")
@@ -1629,6 +1716,19 @@ class LiveLinkClient:
             elif event == "MATERIAL_UPDATE":
                 mid = msg["material_uuid"]
                 bc = msg.get("base_color") or [0.8, 0.8, 0.8, 1.0]
+                raw_textures = msg.get("textures") or []
+                textures = [
+                    MaterialTextureRef(
+                        node_name=str(t.get("node_name", "")),
+                        image_uuid=str(t.get("image_uuid", "")),
+                        image_name=str(t.get("image_name", "")),
+                        colorspace=str(t.get("colorspace", "")),
+                        projection=str(t.get("projection", "FLAT")),
+                        extension=str(t.get("extension", "REPEAT")),
+                    )
+                    for t in raw_textures
+                    if isinstance(t, dict)
+                ]
                 self._scene.materials[mid] = MaterialData(
                     material_uuid=mid,
                     name=msg.get("name", ""),
@@ -1636,12 +1736,97 @@ class LiveLinkClient:
                     metallic=float(msg.get("metallic", 0.0)),
                     roughness=float(msg.get("roughness", 0.5)),
                     use_nodes=bool(msg.get("use_nodes", False)),
+                    textures=textures,
                     custom_properties=dict(msg.get("custom_properties") or {}),
                 )
                 self._scene.revision += 1
                 rev = self._scene.revision
             elif event == "MATERIAL_DELETE":
                 self._scene.materials.pop(msg["material_uuid"], None)
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "IMAGE_UPDATE":
+                iid = msg["image_uuid"]
+                self._scene.images[iid] = ImageData(
+                    image_uuid=iid,
+                    name=str(msg.get("name", "")),
+                    filepath=str(msg.get("filepath", "")),
+                    filepath_raw=str(msg.get("filepath_raw", "")),
+                    source=str(msg.get("source", "FILE")),
+                    file_format=str(msg.get("file_format", "")),
+                    width=int(msg.get("width", 0)),
+                    height=int(msg.get("height", 0)),
+                    channels=int(msg.get("channels", 4)),
+                    is_float=bool(msg.get("is_float", False)),
+                    packed=bool(msg.get("packed", False)),
+                    colorspace=str(msg.get("colorspace", "")),
+                    alpha_mode=str(msg.get("alpha_mode", "STRAIGHT")),
+                )
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "IMAGE_DELETE":
+                self._scene.images.pop(msg["image_uuid"], None)
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "ARMATURE_UPDATE":
+                oid = msg["object_uuid"]
+                raw_bones = msg.get("bones") or []
+                bones = [
+                    BoneData(
+                        name=str(b.get("name", "")),
+                        parent=str(b["parent"]) if b.get("parent") else None,
+                        use_deform=bool(b.get("use_deform", True)),
+                        head=tuple(float(v) for v in (b.get("head") or (0.0, 0.0, 0.0))[:3]),
+                        tail=tuple(float(v) for v in (b.get("tail") or (0.0, 0.0, 0.0))[:3]),
+                        rest_matrix=_to_mat4(b["rest_matrix"]) if "rest_matrix" in b else np.eye(4, dtype=np.float32),
+                        pose_matrix=_to_mat4(b["pose_matrix"]) if "pose_matrix" in b else np.eye(4, dtype=np.float32),
+                    )
+                    for b in raw_bones
+                    if isinstance(b, dict)
+                ]
+                self._scene.armatures[oid] = ArmatureData(
+                    object_uuid=oid,
+                    data_uuid=str(msg.get("data_uuid", "")),
+                    name=str(msg.get("name", "")),
+                    matrix_world=_to_mat4(msg["matrix_world"]) if "matrix_world" in msg else np.eye(4, dtype=np.float32),
+                    bones=bones,
+                )
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "ARMATURE_DELETE":
+                self._scene.armatures.pop(msg["object_uuid"], None)
+                self._scene.revision += 1
+                rev = self._scene.revision
+            elif event == "UI_CONTEXT_UPDATE":
+                raw_ne = msg.get("node_editor")
+                node_ed = (
+                    NodeEditorContext(
+                        tree_type=str(raw_ne.get("tree_type", "")),
+                        tree_name=str(raw_ne.get("tree_name", "")),
+                        active_node=str(raw_ne.get("active_node", "")),
+                        selected_nodes=[str(n) for n in (raw_ne.get("selected_nodes") or [])],
+                    )
+                    if isinstance(raw_ne, dict)
+                    else None
+                )
+                self._scene.ui_context = UIContextData(
+                    mode=str(msg.get("mode", "OBJECT")),
+                    workspace=str(msg.get("workspace", "")),
+                    active_object_uuid=msg.get("active_object_uuid"),
+                    active_object_name=str(msg.get("active_object_name", "")),
+                    selected_object_uuids=[str(u) for u in (msg.get("selected_object_uuids") or [])],
+                    active_material_index=int(msg.get("active_material_index", -1)),
+                    active_material_uuid=msg.get("active_material_uuid"),
+                    active_modifier=str(msg.get("active_modifier", "")),
+                    active_shape_key=str(msg.get("active_shape_key", "")),
+                    active_vertex_group=str(msg.get("active_vertex_group", "")),
+                    active_uv_layer=str(msg.get("active_uv_layer", "")),
+                    active_color_attribute=str(msg.get("active_color_attribute", "")),
+                    active_bone=str(msg.get("active_bone", "")),
+                    selected_bones=[str(b) for b in (msg.get("selected_bones") or [])],
+                    properties_tabs=[str(t) for t in (msg.get("properties_tabs") or [])],
+                    node_editor=node_ed,
+                )
                 self._scene.revision += 1
                 rev = self._scene.revision
             elif event == "LIGHT_UPDATE":

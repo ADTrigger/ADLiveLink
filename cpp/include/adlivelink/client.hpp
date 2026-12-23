@@ -78,6 +78,16 @@ struct VertexGroupWeights {
     std::vector<uint16_t> group_indices;  // N (indices into group_names)
 };
 
+struct GenericAttributeData {
+    std::string name;
+    std::string domain;     // "POINT" (V), "CORNER" (L), or "FACE" (remapped to T triangles)
+    std::string data_type;  // "FLOAT", "FLOAT2", "FLOAT_VECTOR", "QUATERNION", "INT", "BOOLEAN"
+    uint32_t components = 1;
+    uint32_t count = 0;
+    std::vector<float> float_values;  // count * components (for FLOAT / FLOAT2 / FLOAT_VECTOR / QUATERNION)
+    std::vector<int32_t> int_values;  // count * components (for INT / BOOLEAN)
+};
+
 struct MeshData {
     std::string mesh_uuid;
     std::vector<float> positions;        // V * 3 (x, y, z)
@@ -86,13 +96,17 @@ struct MeshData {
     std::vector<uint32_t> indices;       // T * 3 (pre-triangulated vertex indices)
     std::vector<int32_t> material_indices; // T (per-triangle material slot index)
     std::vector<float> uvs;              // L * 2 (u, v) active UV layer when has_uv == true
-    std::vector<uint32_t> triangle_loops; // T * 3 (loop index per triangle corner) when has_uv or CORNER colors
+    std::vector<uint32_t> triangle_loops; // T * 3 (loop index per triangle corner) when has_uv, CORNER colors, or CORNER generic attrs
     bool has_uv = false;
     std::string active_uv_layer;
     std::vector<UVLayerData> uv_layers;
     std::string active_color_attribute;
     std::vector<ColorAttributeData> color_attributes;
     VertexGroupWeights vertex_weights;
+    std::vector<uint32_t> prim_quads; // T * 4 CCW quad vertex indices per triangle (v3 == 0xFFFFFFFFu if non-quad)
+    bool has_tangents = false;
+    std::vector<float> tangents;      // L * 4 (tx, ty, tz, bitangent_sign) when has_tangents == true
+    std::vector<GenericAttributeData> generic_attributes;
     uint64_t vertex_revision = 0;
     uint64_t topology_revision = 0;
 };
@@ -109,6 +123,15 @@ struct InstanceData {
     Mat4 matrix_world = identity_mat4();
 };
 
+struct MaterialTextureRef {
+    std::string node_name;
+    std::string image_uuid;
+    std::string image_name;
+    std::string colorspace;
+    std::string projection = "FLAT";
+    std::string extension = "REPEAT";
+};
+
 struct MaterialData {
     std::string material_uuid;
     std::string name;
@@ -116,7 +139,69 @@ struct MaterialData {
     float metallic = 0.0f;
     float roughness = 0.5f;
     bool use_nodes = false;
+    std::vector<MaterialTextureRef> textures;
     std::string custom_properties_json; // Raw JSON object string (e.g. "{}" or "{\"adev_mat\":...}")
+};
+
+struct ImageData {
+    std::string image_uuid;
+    std::string name;
+    std::string filepath;
+    std::string filepath_raw;
+    std::string source = "FILE";
+    std::string file_format;
+    int width = 0;
+    int height = 0;
+    int channels = 4;
+    bool is_float = false;
+    bool packed = false;
+    std::string colorspace;
+    std::string alpha_mode = "STRAIGHT";
+};
+
+struct BoneData {
+    std::string name;
+    std::string parent; // empty if root bone
+    bool use_deform = true;
+    Vec3 head{0.0f, 0.0f, 0.0f};
+    Vec3 tail{0.0f, 0.0f, 0.0f};
+    Mat4 rest_matrix = identity_mat4();
+    Mat4 pose_matrix = identity_mat4();
+};
+
+struct ArmatureData {
+    std::string object_uuid;
+    std::string data_uuid;
+    std::string name;
+    Mat4 matrix_world = identity_mat4();
+    std::vector<BoneData> bones;
+};
+
+struct NodeEditorContext {
+    std::string tree_type;
+    std::string tree_name;
+    std::string active_node;
+    std::vector<std::string> selected_nodes;
+};
+
+struct UIContextData {
+    std::string mode = "OBJECT";
+    std::string workspace;
+    std::string active_object_uuid;
+    std::string active_object_name;
+    std::vector<std::string> selected_object_uuids;
+    int active_material_index = -1;
+    std::string active_material_uuid;
+    std::string active_modifier;
+    std::string active_shape_key;
+    std::string active_vertex_group;
+    std::string active_uv_layer;
+    std::string active_color_attribute;
+    std::string active_bone;
+    std::vector<std::string> selected_bones;
+    std::vector<std::string> properties_tabs;
+    bool has_node_editor = false;
+    NodeEditorContext node_editor;
 };
 
 struct MaterialWrite {
@@ -344,12 +429,15 @@ struct SceneState {
     std::unordered_map<std::string, MeshData> meshes;
     std::unordered_map<std::string, InstanceData> instances;
     std::unordered_map<std::string, MaterialData> materials;
+    std::unordered_map<std::string, ImageData> images;
     std::unordered_map<std::string, LightData> lights;
+    std::unordered_map<std::string, ArmatureData> armatures;
     std::unordered_map<std::string, SceneObjectData> scene_objects;
     std::unordered_map<std::string, std::vector<ModifierData>> modifiers;
     WorldData world;
     ViewState view;
     SceneInfo scene_info;
+    UIContextData ui_context;
     int frame = 0;
     int protocol_version = 0;
     std::vector<std::string> capabilities;
@@ -365,30 +453,39 @@ struct SceneState {
     uint64_t transform_revision = 0;
     uint64_t mesh_revision = 0;
     uint64_t material_revision = 0;
+    uint64_t image_revision = 0;
     uint64_t light_revision = 0;
+    uint64_t armature_revision = 0;
     uint64_t world_revision = 0;
     uint64_t scene_info_revision = 0;
     uint64_t modifier_revision = 0;
+    uint64_t ui_context_revision = 0;
     uint64_t structure_revision = 0;
 
     void clear_scene() {
         meshes.clear();
         instances.clear();
         materials.clear();
+        images.clear();
         lights.clear();
+        armatures.clear();
         scene_objects.clear();
         modifiers.clear();
         world = WorldData{};
+        ui_context = UIContextData{};
         scene_info = SceneInfo{};
         ++revision;
         ++view_revision;
         ++transform_revision;
         ++mesh_revision;
         ++material_revision;
+        ++image_revision;
         ++light_revision;
+        ++armature_revision;
         ++world_revision;
         ++scene_info_revision;
         ++modifier_revision;
+        ++ui_context_revision;
         ++structure_revision;
     }
 };
@@ -481,6 +578,28 @@ inline bool read_json_vec4(const char*& p, const char* end, Vec4& out) {
     return idx >= 3;
 }
 
+inline bool read_json_vec3(const char*& p, const char* end, Vec3& out) {
+    if (p >= end || *p != '[') return false;
+    ++p;
+    out = {0.0f, 0.0f, 0.0f};
+    int idx = 0;
+    while (p < end && idx < 3) {
+        skip_ws(p, end);
+        if (p < end && *p == ']') break;
+        char* next = nullptr;
+        out[static_cast<size_t>(idx++)] = static_cast<float>(std::strtod(p, &next));
+        if (next == p) break;
+        p = next;
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    while (p < end && *p != ']') ++p;
+    if (p < end && *p == ']') ++p;
+    return idx == 3;
+}
+
+inline std::string json_unescape(std::string_view in);
+
 inline bool read_json_string_array(const char*& p, const char* end, std::vector<std::string>& out) {
     if (p >= end || *p != '[') return false;
     ++p;
@@ -494,7 +613,7 @@ inline bool read_json_string_array(const char*& p, const char* end, std::vector<
         if (*p == '"') {
             std::string_view val;
             if (!read_json_string(p, end, val)) return false;
-            out.emplace_back(val);
+            out.emplace_back(json_unescape(val));
         } else {
             // null or non-string -> empty slot
             skip_json_value(p, end);
@@ -740,7 +859,17 @@ struct SharedMemoryView {
         return true;
     }
 
-    // Verifies after memcpy that the writer has not wrapped around and overwritten [offset, ...).
+    static bool is_ring_state_safe(uint64_t state, size_t offset, uint32_t msg_generation) noexcept {
+        const uint32_t cur_gen = static_cast<uint32_t>((state >> 32) & 0xFFFFFFFFULL);
+        const uint32_t cur_end = static_cast<uint32_t>(state & 0xFFFFFFFFULL);
+        if (cur_gen == msg_generation) return true;
+        if (cur_gen == static_cast<uint32_t>(msg_generation + 1U) && static_cast<size_t>(cur_end) <= offset) {
+            return true;
+        }
+        return false;
+    }
+
+    // Verifies that the writer has not wrapped around and overwritten [offset, ...).
     bool verify_ring_slice(size_t offset, uint32_t msg_generation) const {
         if (!address) return false;
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -750,11 +879,43 @@ struct SharedMemoryView {
         }
         uint64_t state = 0;
         std::memcpy(&state, bytes + 8, sizeof(uint64_t));
-        const uint32_t cur_gen = static_cast<uint32_t>((state >> 32) & 0xFFFFFFFFULL);
-        const uint32_t cur_end = static_cast<uint32_t>(state & 0xFFFFFFFFULL);
-        if (cur_gen == msg_generation) return true;
-        if (cur_gen == static_cast<uint32_t>(msg_generation + 1U) && static_cast<size_t>(cur_end) <= offset) {
+        return is_ring_state_safe(state, offset, msg_generation);
+    }
+
+    // Seqlock-protected read of a ring slice (odd seq while writing, even when idle).
+    bool read_ring_slice(size_t offset, size_t required_bytes, bool has_generation, uint32_t msg_generation, std::byte* dst) const {
+        if (!address) return false;
+        const auto* bytes = static_cast<const std::byte*>(address);
+        if (!has_generation || std::memcmp(bytes, "ADLLRING", 8) != 0) {
+            std::memcpy(dst, bytes + offset, required_bytes);
             return true;
+        }
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint64_t state_before = 0;
+            uint64_t seq_before = 0;
+            std::memcpy(&state_before, bytes + 8, sizeof(uint64_t));
+            std::memcpy(&seq_before, bytes + 16, sizeof(uint64_t));
+            if (seq_before & 1ULL) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            if (!is_ring_state_safe(state_before, offset, msg_generation)) {
+                return false;
+            }
+            std::memcpy(dst, bytes + offset, required_bytes);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint64_t state_after = 0;
+            uint64_t seq_after = 0;
+            std::memcpy(&state_after, bytes + 8, sizeof(uint64_t));
+            std::memcpy(&seq_after, bytes + 16, sizeof(uint64_t));
+            if (seq_after == seq_before && state_after == state_before) {
+                return true;
+            }
+            if (!is_ring_state_safe(state_after, offset, msg_generation)) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         return false;
     }
@@ -793,6 +954,21 @@ struct ParsedMessage {
     std::string_view payload_json;
     std::string_view active_uv_layer;
     std::string_view active_color_attribute;
+    std::string_view image_uuid;
+    std::string_view filepath;
+    std::string_view filepath_raw;
+    std::string_view file_format;
+    std::string_view colorspace;
+    std::string_view alpha_mode;
+    std::string_view mode;
+    std::string_view workspace;
+    std::string_view active_object_uuid;
+    std::string_view active_object_name;
+    std::string_view active_material_uuid;
+    std::string_view active_modifier;
+    std::string_view active_shape_key;
+    std::string_view active_vertex_group;
+    std::string_view active_bone;
     bool ok = false;
     Mat4 matrix_world = identity_mat4();
     bool has_matrix = false;
@@ -819,14 +995,33 @@ struct ParsedMessage {
         bool active = false;
         bool active_render = false;
     };
+    struct GenericAttrMeta {
+        std::string name;
+        std::string domain;
+        std::string data_type;
+        uint32_t components = 1;
+        uint32_t count = 0;
+        size_t bytes = 0;
+    };
     std::vector<UVLayerMeta> uv_layers;
     std::vector<ColorAttrMeta> color_attributes;
+    std::vector<GenericAttrMeta> generic_attributes;
     std::vector<std::string> vertex_group_names;
+    std::vector<MaterialTextureRef> textures;
+    std::vector<BoneData> bones;
+    std::vector<std::string> selected_object_uuids;
+    std::vector<std::string> selected_bones;
+    std::vector<std::string> properties_tabs;
+    bool has_node_editor = false;
+    NodeEditorContext node_editor;
     bool is_instance = false;
     bool use_nodes = false;
     bool has_uv = false;
+    bool has_tangents = false;
     bool per_corner_normals = false;
     bool use_preview_range = false;
+    bool is_float = false;
+    bool packed = false;
     bool has_frame_subframe = false;
     bool has_effective_fps = false;
     bool has_frame_count = false;
@@ -863,6 +1058,10 @@ struct ParsedMessage {
     double roughness = 0.5;
     double energy = 0.0;
     double strength = 1.0;
+    int width = 0;
+    int height = 0;
+    int channels = 4;
+    int active_material_index = -1;
     size_t offset = 0;
     size_t size = 0;
     size_t shm_total_size = 0;
@@ -884,6 +1083,9 @@ struct ParsedMessage {
     size_t color_attributes_bytes = 0;
     size_t vertex_weight_count = 0;
     size_t vertex_weights_bytes = 0;
+    size_t prim_quads_bytes = 0;
+    size_t tangents_bytes = 0;
+    size_t generic_attributes_bytes = 0;
     bool has_shm_region = false;
 };
 
@@ -931,6 +1133,65 @@ inline void parse_shm_object(const char*& p, const char* end, ParsedMessage& msg
         skip_ws(p, end);
         if (p < end && *p == ',') ++p;
     }
+}
+
+inline bool parse_generic_attributes_array(const char*& p, const char* end, std::vector<ParsedMessage::GenericAttrMeta>& out) {
+    if (p >= end || *p != '[') return false;
+    ++p;
+    out.clear();
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end || *p == ']') {
+            if (p < end) ++p;
+            return true;
+        }
+        if (*p != '{') {
+            skip_json_value(p, end);
+        } else {
+            ++p;
+            ParsedMessage::GenericAttrMeta item;
+            while (p < end) {
+                skip_ws(p, end);
+                if (p >= end || *p == '}') {
+                    if (p < end) ++p;
+                    break;
+                }
+                std::string_view key;
+                if (!read_json_string(p, end, key)) return false;
+                skip_ws(p, end);
+                if (p >= end || *p != ':') return false;
+                ++p;
+                skip_ws(p, end);
+                if (p >= end) return false;
+                if (*p == '"') {
+                    std::string_view val;
+                    if (!read_json_string(p, end, val)) return false;
+                    if (key == "name") item.name = json_unescape(val);
+                    else if (key == "domain") item.domain = std::string(val);
+                    else if (key == "data_type") item.data_type = std::string(val);
+                } else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) {
+                    char* next = nullptr;
+                    const double num = std::strtod(p, &next);
+                    if (next == p) {
+                        skip_json_value(p, end);
+                    } else {
+                        p = next;
+                        if (key == "components") item.components = static_cast<uint32_t>(num);
+                        else if (key == "count") item.count = static_cast<uint32_t>(num);
+                        else if (key == "bytes") item.bytes = static_cast<size_t>(num);
+                    }
+                } else {
+                    skip_json_value(p, end);
+                }
+                skip_ws(p, end);
+                if (p < end && *p == ',') ++p;
+            }
+            out.push_back(std::move(item));
+        }
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    return false;
 }
 
 inline bool parse_modifiers_array(const char*& p, const char* end, std::vector<ModifierData>& out) {
@@ -1128,6 +1389,157 @@ inline bool parse_color_attributes_array(const char*& p, const char* end, std::v
     return false;
 }
 
+inline bool parse_textures_array(const char*& p, const char* end, std::vector<MaterialTextureRef>& out) {
+    skip_ws(p, end);
+    if (p >= end || *p != '[') return false;
+    ++p;
+    out.clear();
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end) return false;
+        if (*p == ']') {
+            ++p;
+            return true;
+        }
+        if (*p != '{') {
+            skip_json_value(p, end);
+        } else {
+            ++p;
+            MaterialTextureRef item;
+            while (p < end) {
+                skip_ws(p, end);
+                if (p >= end) return false;
+                if (*p == '}') {
+                    ++p;
+                    break;
+                }
+                std::string_view key;
+                if (!read_json_string(p, end, key)) return false;
+                skip_ws(p, end);
+                if (p >= end || *p != ':') return false;
+                ++p;
+                skip_ws(p, end);
+                if (p >= end) return false;
+                if (*p == '"') {
+                    std::string_view val;
+                    if (!read_json_string(p, end, val)) return false;
+                    if (key == "node_name") item.node_name = json_unescape(val);
+                    else if (key == "image_uuid") item.image_uuid = json_unescape(val);
+                    else if (key == "image_name") item.image_name = json_unescape(val);
+                    else if (key == "colorspace") item.colorspace = json_unescape(val);
+                    else if (key == "projection") item.projection = json_unescape(val);
+                    else if (key == "extension") item.extension = json_unescape(val);
+                } else {
+                    skip_json_value(p, end);
+                }
+                skip_ws(p, end);
+                if (p < end && *p == ',') ++p;
+            }
+            out.push_back(std::move(item));
+        }
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    return false;
+}
+
+inline bool parse_bones_array(const char*& p, const char* end, std::vector<BoneData>& out) {
+    skip_ws(p, end);
+    if (p >= end || *p != '[') return false;
+    ++p;
+    out.clear();
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end) return false;
+        if (*p == ']') {
+            ++p;
+            return true;
+        }
+        if (*p != '{') {
+            skip_json_value(p, end);
+        } else {
+            ++p;
+            BoneData bone;
+            while (p < end) {
+                skip_ws(p, end);
+                if (p >= end) return false;
+                if (*p == '}') {
+                    ++p;
+                    break;
+                }
+                std::string_view key;
+                if (!read_json_string(p, end, key)) return false;
+                skip_ws(p, end);
+                if (p >= end || *p != ':') return false;
+                ++p;
+                skip_ws(p, end);
+                if (p >= end) return false;
+                if (*p == '"') {
+                    std::string_view val;
+                    if (!read_json_string(p, end, val)) return false;
+                    if (key == "name") bone.name = json_unescape(val);
+                    else if (key == "parent") bone.parent = json_unescape(val);
+                } else if (*p == 't' || *p == 'f') {
+                    const bool val = (*p == 't');
+                    skip_json_value(p, end);
+                    if (key == "use_deform") bone.use_deform = val;
+                } else if (*p == '[') {
+                    if (key == "head") read_json_vec3(p, end, bone.head);
+                    else if (key == "tail") read_json_vec3(p, end, bone.tail);
+                    else if (key == "rest_matrix") read_json_mat4(p, end, bone.rest_matrix);
+                    else if (key == "pose_matrix") read_json_mat4(p, end, bone.pose_matrix);
+                    else skip_json_value(p, end);
+                } else {
+                    skip_json_value(p, end);
+                }
+                skip_ws(p, end);
+                if (p < end && *p == ',') ++p;
+            }
+            out.push_back(std::move(bone));
+        }
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    return false;
+}
+
+inline bool parse_node_editor_object(const char*& p, const char* end, NodeEditorContext& out) {
+    skip_ws(p, end);
+    if (p >= end || *p != '{') return false;
+    ++p;
+    out = NodeEditorContext{};
+    while (p < end) {
+        skip_ws(p, end);
+        if (p >= end) return false;
+        if (*p == '}') {
+            ++p;
+            return true;
+        }
+        std::string_view key;
+        if (!read_json_string(p, end, key)) return false;
+        skip_ws(p, end);
+        if (p >= end || *p != ':') return false;
+        ++p;
+        skip_ws(p, end);
+        if (p >= end) return false;
+        if (*p == '"') {
+            std::string_view val;
+            if (!read_json_string(p, end, val)) return false;
+            if (key == "tree_type") out.tree_type = json_unescape(val);
+            else if (key == "tree_name") out.tree_name = json_unescape(val);
+            else if (key == "active_node") out.active_node = json_unescape(val);
+        } else if (*p == '[') {
+            if (key == "selected_nodes") read_json_string_array(p, end, out.selected_nodes);
+            else skip_json_value(p, end);
+        } else {
+            skip_json_value(p, end);
+        }
+        skip_ws(p, end);
+        if (p < end && *p == ',') ++p;
+    }
+    return false;
+}
+
 inline void parse_json_object(const char*& p, const char* end, ParsedMessage& msg) {
     skip_ws(p, end);
     if (p >= end || *p != '{') return;
@@ -1170,6 +1582,8 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
                 msg.custom_properties_json = std::string_view(obj_start, static_cast<size_t>(p - obj_start));
             } else if (key == "shared_memory") {
                 parse_shm_object(p, end, msg);
+            } else if (key == "node_editor") {
+                msg.has_node_editor = parse_node_editor_object(p, end, msg.node_editor);
             } else {
                 parse_json_object(p, end, msg);
             }
@@ -1190,8 +1604,20 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
                 parse_uv_layers_array(p, end, msg.uv_layers);
             } else if (key == "color_attributes") {
                 parse_color_attributes_array(p, end, msg.color_attributes);
+            } else if (key == "generic_attributes") {
+                parse_generic_attributes_array(p, end, msg.generic_attributes);
             } else if (key == "vertex_group_names") {
                 read_json_string_array(p, end, msg.vertex_group_names);
+            } else if (key == "textures") {
+                parse_textures_array(p, end, msg.textures);
+            } else if (key == "bones") {
+                parse_bones_array(p, end, msg.bones);
+            } else if (key == "selected_object_uuids") {
+                read_json_string_array(p, end, msg.selected_object_uuids);
+            } else if (key == "selected_bones") {
+                read_json_string_array(p, end, msg.selected_bones);
+            } else if (key == "properties_tabs") {
+                read_json_string_array(p, end, msg.properties_tabs);
             } else {
                 skip_json_value(p, end);
             }
@@ -1206,6 +1632,7 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
             else if (key == "world_uuid") msg.world_uuid = val;
             else if (key == "scene_uuid") msg.scene_uuid = val;
             else if (key == "data_uuid") msg.data_uuid = val;
+            else if (key == "image_uuid") msg.image_uuid = val;
             else if (key == "name") msg.name = val;
             else if (key == "object_type") msg.object_type = val;
             else if (key == "light_type") msg.light_type = val;
@@ -1218,6 +1645,11 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
             else if (key == "shared_memory") msg.shared_memory = val;
             else if (key == "projection") msg.projection = val;
             else if (key == "source") msg.source = val;
+            else if (key == "filepath") msg.filepath = val;
+            else if (key == "filepath_raw") msg.filepath_raw = val;
+            else if (key == "file_format") msg.file_format = val;
+            else if (key == "colorspace") msg.colorspace = val;
+            else if (key == "alpha_mode") msg.alpha_mode = val;
             else if (key == "request_id") msg.request_id = val;
             else if (key == "command") msg.command = val;
             else if (key == "uuid") msg.uuid = val;
@@ -1226,15 +1658,27 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
             else if (key == "channel") msg.channel = val;
             else if (key == "active_uv_layer") msg.active_uv_layer = val;
             else if (key == "active_color_attribute") msg.active_color_attribute = val;
+            else if (key == "mode") msg.mode = val;
+            else if (key == "workspace") msg.workspace = val;
+            else if (key == "active_object_uuid") msg.active_object_uuid = val;
+            else if (key == "active_object_name") msg.active_object_name = val;
+            else if (key == "active_material_uuid") msg.active_material_uuid = val;
+            else if (key == "active_modifier") msg.active_modifier = val;
+            else if (key == "active_shape_key") msg.active_shape_key = val;
+            else if (key == "active_vertex_group") msg.active_vertex_group = val;
+            else if (key == "active_bone") msg.active_bone = val;
         } else if (*p == 't' || *p == 'f') {
             const bool val = (*p == 't');
             skip_json_value(p, end);
             if (key == "is_instance") msg.is_instance = val;
             else if (key == "use_nodes") msg.use_nodes = val;
             else if (key == "has_uv") msg.has_uv = val;
+            else if (key == "has_tangents") msg.has_tangents = val;
             else if (key == "per_corner_normals") msg.per_corner_normals = val;
             else if (key == "use_preview_range") msg.use_preview_range = val;
             else if (key == "ok") msg.ok = val;
+            else if (key == "is_float") msg.is_float = val;
+            else if (key == "packed") msg.packed = val;
         } else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) {
             char* next = nullptr;
             const double num = std::strtod(p, &next);
@@ -1274,6 +1718,10 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
                 else if (key == "roughness") msg.roughness = num;
                 else if (key == "energy") msg.energy = num;
                 else if (key == "strength") msg.strength = num;
+                else if (key == "width") msg.width = static_cast<int>(num);
+                else if (key == "height") msg.height = static_cast<int>(num);
+                else if (key == "channels") msg.channels = static_cast<int>(num);
+                else if (key == "active_material_index") msg.active_material_index = static_cast<int>(num);
                 else if (key == "offset") { msg.offset = static_cast<size_t>(num); msg.has_shm_region = true; }
                 else if (key == "size") msg.size = static_cast<size_t>(num);
                 else if (key == "vertex_count") msg.vertex_count = static_cast<size_t>(num);
@@ -1290,6 +1738,9 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
                 else if (key == "color_attributes_bytes") msg.color_attributes_bytes = static_cast<size_t>(num);
                 else if (key == "vertex_weight_count") msg.vertex_weight_count = static_cast<size_t>(num);
                 else if (key == "vertex_weights_bytes") msg.vertex_weights_bytes = static_cast<size_t>(num);
+                else if (key == "prim_quads_bytes") msg.prim_quads_bytes = static_cast<size_t>(num);
+                else if (key == "tangents_bytes") msg.tangents_bytes = static_cast<size_t>(num);
+                else if (key == "generic_attributes_bytes") msg.generic_attributes_bytes = static_cast<size_t>(num);
             }
         } else {
             skip_json_value(p, end);
@@ -1329,11 +1780,11 @@ inline bool parse_session_json(std::string_view text, SessionInfo& out) {
         if (*p == '"') {
             std::string_view val;
             if (!read_json_string(p, end, val)) return false;
-            if (key == "host") out.host = std::string(val);
-            else if (key == "shared_memory") out.shared_memory = std::string(val);
-            else if (key == "blend_file") out.blend_file = std::string(val);
-            else if (key == "blend_name") out.blend_name = std::string(val);
-            else if (key == "scene_name") out.scene_name = std::string(val);
+            if (key == "host") out.host = json_unescape(val);
+            else if (key == "shared_memory") out.shared_memory = json_unescape(val);
+            else if (key == "blend_file") out.blend_file = json_unescape(val);
+            else if (key == "blend_name") out.blend_name = json_unescape(val);
+            else if (key == "scene_name") out.scene_name = json_unescape(val);
         } else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) {
             char* next = nullptr;
             const double num = std::strtod(p, &next);
@@ -1362,19 +1813,22 @@ inline std::string_view event_topic(std::string_view event) noexcept {
     if (event == "INSTANCE_UPDATE" || event == "OBJECT_TRANSFORM" ||
         event == "OBJECT_MODIFIERS_UPDATE" || event == "OBJECT_DELETE" ||
         event == "SCENE_OBJECT_UPDATE" || event == "MATERIAL_UPDATE" ||
-        event == "MATERIAL_DELETE" || event == "LIGHT_UPDATE" || event == "LIGHT_DELETE") {
+        event == "MATERIAL_DELETE" || event == "LIGHT_UPDATE" || event == "LIGHT_DELETE" ||
+        event == "IMAGE_UPDATE" || event == "IMAGE_DELETE" ||
+        event == "ARMATURE_UPDATE" || event == "ARMATURE_DELETE") {
         return "render_instances";
     }
     if (event == "MESH_UPDATE" || event == "MESH_VERTICES_UPDATE" || event == "MESH_DELETE") {
         return "render_geometry";
     }
     if (event == "VIEW_UPDATE") return "viewport";
+    if (event == "UI_CONTEXT_UPDATE") return "ui_context";
     return {};
 }
 
 inline std::vector<std::string> expand_topics(const std::vector<std::string>& topics) {
     std::vector<std::string> out;
-    out.reserve(topics.size() + 5);
+    out.reserve(topics.size() + 6);
     for (const auto& t : topics) {
         if (t == "all") {
             out.emplace_back("app_message");
@@ -1382,6 +1836,7 @@ inline std::vector<std::string> expand_topics(const std::vector<std::string>& to
             out.emplace_back("render_instances");
             out.emplace_back("render_geometry");
             out.emplace_back("viewport");
+            out.emplace_back("ui_context");
         } else if (!t.empty()) {
             out.push_back(t);
         }
@@ -1393,7 +1848,8 @@ inline std::vector<std::string> expand_topics(const std::vector<std::string>& to
 
 inline bool has_scene_topic(const std::vector<std::string>& expanded) noexcept {
     for (const auto& t : expanded) {
-        if (t == "scene_meta" || t == "render_instances" || t == "render_geometry" || t == "viewport") {
+        if (t == "scene_meta" || t == "render_instances" || t == "render_geometry" ||
+            t == "viewport" || t == "ui_context") {
             return true;
         }
     }
@@ -1907,6 +2363,61 @@ public:
         return send_command_line(oss.str());
     }
 
+    // Requests pixel data for an image datablock ("rgba8", "rgba32f", or "packed").
+    // The response arrives in WriteAck::result_json (containing shared_memory mailbox descriptor or data_b64).
+    bool read_image_pixels(
+        const std::string& image_uuid,
+        const std::string& mode = "rgba8",
+        bool inline_base64 = false,
+        const std::string& request_id = {}
+    ) {
+        if (image_uuid.empty()) return false;
+        std::ostringstream oss;
+        oss << "{\"event\":\"READ_IMAGE_PIXELS\",\"image_uuid\":\"" << detail::json_escape(image_uuid)
+            << "\",\"mode\":\"" << detail::json_escape(mode.empty() ? std::string("rgba8") : mode)
+            << "\",\"inline_base64\":" << (inline_base64 ? "true" : "false");
+        if (!request_id.empty()) oss << ",\"request_id\":\"" << detail::json_escape(request_id) << "\"";
+        oss << "}\n";
+        return send_command_line(oss.str());
+    }
+
+    // Reads a seqlock-guarded shared-memory mailbox payload (e.g. returned in READ_IMAGE_PIXELS WriteAck).
+    static bool read_shared_memory_mailbox(
+        const std::string& shm_name,
+        size_t offset,
+        size_t required_bytes,
+        uint64_t expected_rev,
+        std::vector<std::byte>& out
+    ) {
+        out.resize(required_bytes);
+        if (required_bytes == 0) return true;
+        if (shm_name.empty()) return false;
+        detail::SharedMemoryView view;
+        if (!view.open(shm_name) || !view.address) return false;
+        const auto* base = static_cast<const std::byte*>(view.address);
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint64_t seq = 0;
+            uint64_t payload_size = 0;
+            std::memcpy(&seq, base, sizeof(uint64_t));
+            std::memcpy(&payload_size, base + sizeof(uint64_t), sizeof(uint64_t));
+            if (seq & 1ULL) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            if (seq == 0ULL) return false;
+            if (expected_rev != 0ULL && seq < expected_rev) return false;
+            if (required_bytes > static_cast<size_t>(payload_size)) return false;
+            std::memcpy(out.data(), base + offset, required_bytes);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint64_t seq_after = 0;
+            std::memcpy(&seq_after, base, sizeof(uint64_t));
+            if (seq_after == seq) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+
     // Requires "Allow remote script execution" in Blender's ADLiveLink add-on preferences.
     // The script may use bpy, args, scene, payload and assign `result` (returned in WriteAck::result_json).
     bool exec_python(
@@ -2160,7 +2671,7 @@ private:
     }
 
     bool read_mailbox_payload(const detail::ParsedMessage& msg, size_t required_bytes, std::vector<std::byte>& out) {
-        detail::SharedMemoryView* view = get_mailbox_view(std::string(msg.shm_name));
+        detail::SharedMemoryView* view = get_mailbox_view(detail::json_unescape(msg.shm_name));
         if (!view || !view->address) {
             trigger_torn_recovery();
             return false;
@@ -2216,12 +2727,13 @@ private:
         out.resize(required_bytes);
         if (required_bytes == 0) return true;
 
-        if (!msg.shm_name.empty() && msg.shm_name != shm_.name) {
+        const std::string unescaped_shm_name = detail::json_unescape(msg.shm_name);
+        if (!unescaped_shm_name.empty() && unescaped_shm_name != shm_.name) {
             if (msg.shm_is_mailbox) {
                 return read_mailbox_payload(msg, required_bytes, out);
             }
             detail::SharedMemoryView blob;
-            if (!blob.open(std::string(msg.shm_name))) {
+            if (!blob.open(unescaped_shm_name)) {
                 trigger_torn_recovery();
                 return false;
             }
@@ -2231,9 +2743,7 @@ private:
         }
 
         if (!shm_.address) return false;
-        const auto* base = static_cast<const std::byte*>(shm_.address) + msg.offset;
-        std::memcpy(out.data(), base, required_bytes);
-        if (msg.has_shm_generation && !shm_.verify_ring_slice(msg.offset, msg.shm_generation)) {
+        if (!shm_.read_ring_slice(msg.offset, required_bytes, msg.has_shm_generation, msg.shm_generation, out.data())) {
             trigger_torn_recovery();
             return false;
         }
@@ -2253,6 +2763,9 @@ private:
             msg.extra_uvs_bytes,
             msg.color_attributes_bytes,
             msg.vertex_weights_bytes,
+            msg.prim_quads_bytes,
+            msg.tangents_bytes,
+            msg.generic_attributes_bytes,
         };
         for (size_t s : sections) {
             if (s > msg.size || total > msg.size - s) return false;
@@ -2266,7 +2779,7 @@ private:
         size_t off = 0;
 
         MeshData mesh;
-        mesh.mesh_uuid = std::string(msg.mesh_uuid);
+        mesh.mesh_uuid = detail::json_unescape(msg.mesh_uuid);
         mesh.has_uv = msg.has_uv;
         mesh.active_uv_layer = detail::json_unescape(msg.active_uv_layer);
         mesh.active_color_attribute = detail::json_unescape(msg.active_color_attribute);
@@ -2382,6 +2895,53 @@ private:
                 std::memcpy(mesh.vertex_weights.group_indices.data(), base + off + off_bytes + w_bytes, gi_bytes);
             }
         }
+        off += msg.vertex_weights_bytes;
+
+        // Section 10: per-triangle quad vertex indices (T * 4 uint32; v3 == 0xFFFFFFFFu if non-quad)
+        if (tri_count > 0 && msg.prim_quads_bytes >= tri_count * 4 * sizeof(uint32_t)) {
+            mesh.prim_quads.resize(tri_count * 4);
+            std::memcpy(mesh.prim_quads.data(), base + off, tri_count * 4 * sizeof(uint32_t));
+        }
+        off += msg.prim_quads_bytes;
+
+        // Section 11: MikkTSpace per-loop tangents (L * 4 float32: tx, ty, tz, bitangent_sign)
+        mesh.has_tangents = msg.has_tangents;
+        if (msg.has_tangents && msg.loop_count > 0 && msg.tangents_bytes >= msg.loop_count * 4 * sizeof(float)) {
+            mesh.tangents.resize(msg.loop_count * 4);
+            std::memcpy(mesh.tangents.data(), base + off, msg.loop_count * 4 * sizeof(float));
+        } else {
+            mesh.has_tangents = false;
+        }
+        off += msg.tangents_bytes;
+
+        // Section 12: generic mesh.attributes (POINT / CORNER / FACE->triangle; float32 or int32)
+        if (!msg.generic_attributes.empty() && msg.generic_attributes_bytes > 0) {
+            size_t g_off = off;
+            const size_t g_end = off + msg.generic_attributes_bytes;
+            mesh.generic_attributes.reserve(msg.generic_attributes.size());
+            for (const auto& meta : msg.generic_attributes) {
+                if (meta.bytes > g_end - g_off) break;
+                const size_t elem_count = static_cast<size_t>(meta.count) * static_cast<size_t>(meta.components);
+                const size_t needed = elem_count * 4;
+                if (elem_count > 0 && meta.bytes >= needed) {
+                    GenericAttributeData attr;
+                    attr.name = meta.name;
+                    attr.domain = meta.domain;
+                    attr.data_type = meta.data_type;
+                    attr.components = meta.components;
+                    attr.count = meta.count;
+                    if (meta.data_type == "INT" || meta.data_type == "BOOLEAN") {
+                        attr.int_values.resize(elem_count);
+                        std::memcpy(attr.int_values.data(), base + g_off, needed);
+                    } else {
+                        attr.float_values.resize(elem_count);
+                        std::memcpy(attr.float_values.data(), base + g_off, needed);
+                    }
+                    mesh.generic_attributes.push_back(std::move(attr));
+                }
+                g_off += meta.bytes;
+            }
+        }
 
         out.mesh_uuid = mesh.mesh_uuid;
         out.vertices_only = false;
@@ -2397,7 +2957,7 @@ private:
         std::vector<std::byte> raw;
         if (!read_shm_payload(msg, required, raw)) return false;
 
-        out.mesh_uuid = std::string(msg.mesh_uuid);
+        out.mesh_uuid = detail::json_unescape(msg.mesh_uuid);
         out.vertices_only = true;
         out.positions_only.resize(msg.vertex_count * 3);
         if (required > 0) {
@@ -2411,7 +2971,7 @@ private:
             scene_.clear_scene();
             changed = true;
         } else if (msg.event == "VIEW_UPDATE") {
-            scene_.view.source = std::string(msg.source);
+            scene_.view.source = detail::json_unescape(msg.source);
             scene_.view.orthographic = (msg.projection == "ORTHO");
             if (msg.has_matrix) scene_.view.matrix_world = msg.matrix_world;
             scene_.view.fov_degrees = static_cast<float>(msg.fov_degrees);
@@ -2424,12 +2984,13 @@ private:
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "INSTANCE_UPDATE" && !msg.object_uuid.empty() && !msg.mesh_uuid.empty()) {
-            auto& inst = scene_.instances[std::string(msg.object_uuid)];
-            inst.object_uuid = std::string(msg.object_uuid);
-            inst.source_uuid = std::string(msg.source_uuid);
-            inst.mesh_uuid = std::string(msg.mesh_uuid);
-            inst.object_type = std::string(msg.object_type);
-            inst.name = std::string(msg.name);
+            const std::string obj_id = detail::json_unescape(msg.object_uuid);
+            auto& inst = scene_.instances[obj_id];
+            inst.object_uuid = obj_id;
+            inst.source_uuid = detail::json_unescape(msg.source_uuid);
+            inst.mesh_uuid = detail::json_unescape(msg.mesh_uuid);
+            inst.object_type = detail::json_unescape(msg.object_type);
+            inst.name = detail::json_unescape(msg.name);
             inst.is_instance = msg.is_instance;
             if (msg.has_material_uuids) inst.material_uuids = msg.material_uuids;
             if (msg.has_collections) inst.collections = msg.collections;
@@ -2439,7 +3000,7 @@ private:
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "OBJECT_TRANSFORM" && !msg.object_uuid.empty() && msg.has_matrix) {
-            const std::string id(msg.object_uuid);
+            const std::string id = detail::json_unescape(msg.object_uuid);
             if (auto it = scene_.instances.find(id); it != scene_.instances.end()) {
                 it->second.matrix_world = msg.matrix_world;
                 ++scene_.transform_revision;
@@ -2452,7 +3013,7 @@ private:
                 changed = true;
             }
         } else if (msg.event == "OBJECT_DELETE" && !msg.object_uuid.empty()) {
-            const std::string id(msg.object_uuid);
+            const std::string id = detail::json_unescape(msg.object_uuid);
             scene_.instances.erase(id);
             scene_.scene_objects.erase(id);
             scene_.modifiers.erase(id);
@@ -2460,7 +3021,7 @@ private:
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "OBJECT_MODIFIERS_UPDATE" && !msg.object_uuid.empty()) {
-            const std::string id(msg.object_uuid);
+            const std::string id = detail::json_unescape(msg.object_uuid);
             if (msg.modifiers.empty()) {
                 scene_.modifiers.erase(id);
             } else {
@@ -2470,18 +3031,20 @@ private:
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "MESH_DELETE" && !msg.mesh_uuid.empty()) {
-            scene_.meshes.erase(std::string(msg.mesh_uuid));
+            scene_.meshes.erase(detail::json_unescape(msg.mesh_uuid));
             ++scene_.mesh_revision;
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "MATERIAL_UPDATE" && !msg.material_uuid.empty()) {
-            auto& mat = scene_.materials[std::string(msg.material_uuid)];
-            mat.material_uuid = std::string(msg.material_uuid);
-            mat.name = std::string(msg.name);
+            const std::string mat_id = detail::json_unescape(msg.material_uuid);
+            auto& mat = scene_.materials[mat_id];
+            mat.material_uuid = mat_id;
+            mat.name = detail::json_unescape(msg.name);
             if (msg.has_color) mat.base_color = msg.color;
             mat.metallic = static_cast<float>(msg.metallic);
             mat.roughness = static_cast<float>(msg.roughness);
             mat.use_nodes = msg.use_nodes;
+            mat.textures = msg.textures;
             mat.custom_properties_json = msg.custom_properties_json.empty()
                 ? std::string("{}")
                 : std::string(msg.custom_properties_json);
@@ -2489,16 +3052,79 @@ private:
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "MATERIAL_DELETE" && !msg.material_uuid.empty()) {
-            scene_.materials.erase(std::string(msg.material_uuid));
+            scene_.materials.erase(detail::json_unescape(msg.material_uuid));
             ++scene_.material_revision;
             ++scene_.revision;
             changed = true;
+        } else if (msg.event == "IMAGE_UPDATE" && !msg.image_uuid.empty()) {
+            const std::string img_id = detail::json_unescape(msg.image_uuid);
+            auto& img = scene_.images[img_id];
+            img.image_uuid = img_id;
+            img.name = detail::json_unescape(msg.name);
+            img.filepath = detail::json_unescape(msg.filepath);
+            img.filepath_raw = detail::json_unescape(msg.filepath_raw);
+            img.source = msg.source.empty() ? std::string("FILE") : detail::json_unescape(msg.source);
+            img.file_format = detail::json_unescape(msg.file_format);
+            img.width = msg.width;
+            img.height = msg.height;
+            img.channels = msg.channels;
+            img.is_float = msg.is_float;
+            img.packed = msg.packed;
+            img.colorspace = detail::json_unescape(msg.colorspace);
+            img.alpha_mode = msg.alpha_mode.empty() ? std::string("STRAIGHT") : detail::json_unescape(msg.alpha_mode);
+            ++scene_.image_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "IMAGE_DELETE" && !msg.image_uuid.empty()) {
+            scene_.images.erase(detail::json_unescape(msg.image_uuid));
+            ++scene_.image_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "ARMATURE_UPDATE" && !msg.object_uuid.empty()) {
+            const std::string arm_id = detail::json_unescape(msg.object_uuid);
+            auto& arm = scene_.armatures[arm_id];
+            arm.object_uuid = arm_id;
+            arm.data_uuid = detail::json_unescape(msg.data_uuid);
+            arm.name = detail::json_unescape(msg.name);
+            if (msg.has_matrix) arm.matrix_world = msg.matrix_world;
+            arm.bones = msg.bones;
+            ++scene_.armature_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "ARMATURE_DELETE" && !msg.object_uuid.empty()) {
+            scene_.armatures.erase(detail::json_unescape(msg.object_uuid));
+            ++scene_.armature_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "UI_CONTEXT_UPDATE") {
+            auto& ui = scene_.ui_context;
+            ui.mode = msg.mode.empty() ? std::string("OBJECT") : detail::json_unescape(msg.mode);
+            ui.workspace = detail::json_unescape(msg.workspace);
+            ui.active_object_uuid = detail::json_unescape(msg.active_object_uuid);
+            ui.active_object_name = detail::json_unescape(msg.active_object_name);
+            ui.selected_object_uuids = msg.selected_object_uuids;
+            ui.active_material_index = msg.active_material_index;
+            ui.active_material_uuid = detail::json_unescape(msg.active_material_uuid);
+            ui.active_modifier = detail::json_unescape(msg.active_modifier);
+            ui.active_shape_key = detail::json_unescape(msg.active_shape_key);
+            ui.active_vertex_group = detail::json_unescape(msg.active_vertex_group);
+            ui.active_uv_layer = detail::json_unescape(msg.active_uv_layer);
+            ui.active_color_attribute = detail::json_unescape(msg.active_color_attribute);
+            ui.active_bone = detail::json_unescape(msg.active_bone);
+            ui.selected_bones = msg.selected_bones;
+            ui.properties_tabs = msg.properties_tabs;
+            ui.has_node_editor = msg.has_node_editor;
+            ui.node_editor = msg.has_node_editor ? msg.node_editor : NodeEditorContext{};
+            ++scene_.ui_context_revision;
+            ++scene_.revision;
+            changed = true;
         } else if (msg.event == "LIGHT_UPDATE" && !msg.object_uuid.empty()) {
-            auto& l = scene_.lights[std::string(msg.object_uuid)];
-            l.object_uuid = std::string(msg.object_uuid);
-            l.data_uuid = std::string(msg.data_uuid);
-            l.name = std::string(msg.name);
-            l.light_type = std::string(msg.light_type);
+            const std::string light_id = detail::json_unescape(msg.object_uuid);
+            auto& l = scene_.lights[light_id];
+            l.object_uuid = light_id;
+            l.data_uuid = detail::json_unescape(msg.data_uuid);
+            l.name = detail::json_unescape(msg.name);
+            l.light_type = detail::json_unescape(msg.light_type);
             if (msg.has_color) l.color = {msg.color[0], msg.color[1], msg.color[2]};
             l.energy = static_cast<float>(msg.energy);
             if (msg.has_matrix) l.matrix_world = msg.matrix_world;
@@ -2506,33 +3132,39 @@ private:
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "LIGHT_DELETE" && !msg.object_uuid.empty()) {
-            scene_.lights.erase(std::string(msg.object_uuid));
+            scene_.lights.erase(detail::json_unescape(msg.object_uuid));
             ++scene_.light_revision;
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "WORLD_UPDATE") {
-            scene_.world.world_uuid = std::string(msg.world_uuid);
-            scene_.world.name = std::string(msg.name);
+            scene_.world.world_uuid = detail::json_unescape(msg.world_uuid);
+            scene_.world.name = detail::json_unescape(msg.name);
             if (msg.has_color) scene_.world.color = {msg.color[0], msg.color[1], msg.color[2]};
             scene_.world.strength = static_cast<float>(msg.strength);
-            scene_.world.environment_texture = std::string(msg.environment_texture);
+            scene_.world.environment_texture = detail::json_unescape(msg.environment_texture);
+            ++scene_.world_revision;
+            ++scene_.revision;
+            changed = true;
+        } else if (msg.event == "WORLD_CLEARED") {
+            scene_.world = WorldData{};
             ++scene_.world_revision;
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "SCENE_OBJECT_UPDATE" && !msg.object_uuid.empty()) {
-            auto& obj = scene_.scene_objects[std::string(msg.object_uuid)];
-            obj.object_uuid = std::string(msg.object_uuid);
-            obj.object_type = std::string(msg.object_type);
-            obj.name = std::string(msg.name);
-            obj.data_uuid = std::string(msg.data_uuid);
+            const std::string obj_id = detail::json_unescape(msg.object_uuid);
+            auto& obj = scene_.scene_objects[obj_id];
+            obj.object_uuid = obj_id;
+            obj.object_type = detail::json_unescape(msg.object_type);
+            obj.name = detail::json_unescape(msg.name);
+            obj.data_uuid = detail::json_unescape(msg.data_uuid);
             if (msg.has_matrix) obj.matrix_world = msg.matrix_world;
             ++scene_.structure_revision;
             ++scene_.revision;
             changed = true;
         } else if (msg.event == "SCENE_UPDATE") {
             auto& info = scene_.scene_info;
-            info.scene_uuid = std::string(msg.scene_uuid);
-            info.name = std::string(msg.name);
+            info.scene_uuid = detail::json_unescape(msg.scene_uuid);
+            info.name = detail::json_unescape(msg.name);
             info.fps = msg.fps;
             info.fps_base = msg.fps_base;
             info.effective_fps = msg.has_effective_fps
@@ -2558,12 +3190,12 @@ private:
             info.resolution_percentage = msg.resolution_percentage;
             info.pixel_aspect_x = static_cast<float>(msg.pixel_aspect_x);
             info.pixel_aspect_y = static_cast<float>(msg.pixel_aspect_y);
-            info.render_engine = std::string(msg.render_engine);
-            info.active_camera_uuid = std::string(msg.active_camera_uuid);
-            info.unit_system = msg.unit_system.empty() ? std::string("METRIC") : std::string(msg.unit_system);
+            info.render_engine = detail::json_unescape(msg.render_engine);
+            info.active_camera_uuid = detail::json_unescape(msg.active_camera_uuid);
+            info.unit_system = msg.unit_system.empty() ? std::string("METRIC") : detail::json_unescape(msg.unit_system);
             info.unit_scale_length = static_cast<float>(msg.unit_scale_length);
-            info.view_transform = std::string(msg.view_transform);
-            info.look = std::string(msg.look);
+            info.view_transform = detail::json_unescape(msg.view_transform);
+            info.look = detail::json_unescape(msg.look);
             info.exposure = static_cast<float>(msg.exposure);
             info.gamma = static_cast<float>(msg.gamma);
             info.custom_properties_json = msg.custom_properties_json.empty()
@@ -2608,7 +3240,7 @@ private:
             if (msg.event.empty()) continue;
 
             if (msg.event == "READY") {
-                if (!msg.shared_memory.empty()) shm_.open(std::string(msg.shared_memory));
+                if (!msg.shared_memory.empty()) shm_.open(detail::json_unescape(msg.shared_memory));
                 std::vector<std::string> subs_to_send;
                 bool has_custom_subs = false;
                 bool server_supports_subs = false;
@@ -2635,9 +3267,9 @@ private:
             }
             if (msg.event == "WRITE_ACK") {
                 WriteAck ack;
-                ack.request_id = std::string(msg.request_id);
-                ack.command = std::string(msg.command);
-                ack.uuid = std::string(msg.uuid);
+                ack.request_id = detail::json_unescape(msg.request_id);
+                ack.command = detail::json_unescape(msg.command);
+                ack.uuid = detail::json_unescape(msg.uuid);
                 ack.error = detail::json_unescape(msg.error);
                 ack.result_json = std::string(msg.result_json);
                 ack.stdout_text = detail::json_unescape(msg.stdout_text);

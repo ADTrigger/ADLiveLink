@@ -8,6 +8,8 @@ import bpy
 
 from .extractor import (
     MESH_CONVERTIBLE_TYPES,
+    collect_armature_update,
+    collect_image_update,
     collect_light_update,
     collect_material_update,
     collect_object_modifiers_update,
@@ -19,7 +21,7 @@ MODIFIER_DEEP_POLL_INTERVAL = 2.5
 
 
 class RenderInstancesSyncer:
-    """Tracks and publishes instance bindings, transforms, materials, lights, scene objects, and modifiers."""
+    """Tracks and publishes instance bindings, transforms, materials, images, lights, armatures, scene objects, and modifiers."""
 
     def __init__(self) -> None:
         self.known_instances: dict[int, set[str]] = {}
@@ -27,21 +29,29 @@ class RenderInstancesSyncer:
         self.instance_materials: dict[str, tuple] = {}
         self.object_matrices: dict[str, tuple] = {}
         self.known_materials: dict[str, tuple] = {}
+        self.known_images: dict[str, tuple] = {}
         self.known_lights: dict[str, tuple] = {}
+        self.known_armatures: dict[str, str] = {}
         self.known_scene_objects: dict[str, tuple] = {}
         self.scene_object_matrices: dict[str, tuple] = {}
         self.known_modifiers: dict[str, str] = {}
         self.modifier_quick: dict[int, tuple] = {}
         self.dirty_materials: set[int] = set()
         self.dirty_materials_full = False
+        self.dirty_images: set[int] = set()
+        self.dirty_images_full = False
         self.dirty_lights: set[int] = set()
         self.dirty_lights_full = False
+        self.dirty_armatures: set[int] = set()
+        self.dirty_armatures_full = False
         self.dirty_modifiers: set[int] = set()
         self.dirty_modifiers_full = False
         self.dirty_scene_objects: set[int] = set()
         self.dirty_scene_objects_full = False
         self.last_material_count = -1
+        self.last_image_count = -1
         self.last_light_count = -1
+        self.last_armature_count = -1
         self.last_modifiers_poll = 0.0
         self.last_modifiers_deep_poll = 0.0
 
@@ -51,22 +61,30 @@ class RenderInstancesSyncer:
         self.instance_materials.clear()
         self.object_matrices.clear()
         self.known_materials.clear()
+        self.known_images.clear()
         self.known_lights.clear()
+        self.known_armatures.clear()
         self.known_scene_objects.clear()
         self.scene_object_matrices.clear()
         self.known_modifiers.clear()
         self.modifier_quick.clear()
         self.clear_dirty()
         self.last_material_count = -1
+        self.last_image_count = -1
         self.last_light_count = -1
+        self.last_armature_count = -1
         self.last_modifiers_poll = 0.0
         self.last_modifiers_deep_poll = 0.0
 
     def clear_dirty(self) -> None:
         self.dirty_materials.clear()
         self.dirty_materials_full = False
+        self.dirty_images.clear()
+        self.dirty_images_full = False
         self.dirty_lights.clear()
         self.dirty_lights_full = False
+        self.dirty_armatures.clear()
+        self.dirty_armatures_full = False
         self.dirty_modifiers.clear()
         self.dirty_modifiers_full = False
         self.dirty_scene_objects.clear()
@@ -74,7 +92,9 @@ class RenderInstancesSyncer:
 
     def mark_all_dirty(self) -> None:
         self.dirty_materials_full = True
+        self.dirty_images_full = True
         self.dirty_lights_full = True
+        self.dirty_armatures_full = True
         self.dirty_modifiers_full = True
         self.dirty_scene_objects_full = True
 
@@ -82,8 +102,12 @@ class RenderInstancesSyncer:
         return bool(
             self.dirty_materials
             or self.dirty_materials_full
+            or self.dirty_images
+            or self.dirty_images_full
             or self.dirty_lights
             or self.dirty_lights_full
+            or self.dirty_armatures
+            or self.dirty_armatures_full
             or self.dirty_modifiers
             or self.dirty_modifiers_full
             or self.dirty_scene_objects
@@ -98,13 +122,46 @@ class RenderInstancesSyncer:
     def material_signature(payload: dict) -> tuple:
         custom_props = payload.get("custom_properties") or {}
         custom_json = json.dumps(custom_props, sort_keys=True, separators=(",", ":")) if custom_props else ""
+        textures = payload.get("textures") or []
+        tex_json = json.dumps(textures, sort_keys=True, separators=(",", ":")) if textures else ""
         return (
             payload["name"],
             tuple(payload["base_color"]),
             payload["metallic"],
             payload["roughness"],
             payload["use_nodes"],
+            tex_json,
             custom_json,
+        )
+
+    @staticmethod
+    def image_signature(payload: dict) -> tuple:
+        return (
+            payload["name"],
+            payload["filepath"],
+            payload["filepath_raw"],
+            payload["source"],
+            payload["file_format"],
+            payload["width"],
+            payload["height"],
+            payload["channels"],
+            payload["is_float"],
+            payload["packed"],
+            payload["colorspace"],
+            payload["alpha_mode"],
+        )
+
+    @staticmethod
+    def armature_signature(payload: dict) -> str:
+        return json.dumps(
+            {
+                "name": payload["name"],
+                "data_uuid": payload["data_uuid"],
+                "matrix_world": payload["matrix_world"],
+                "bones": payload["bones"],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
         )
 
     @staticmethod
@@ -345,11 +402,95 @@ class RenderInstancesSyncer:
             return self.sync_modifiers(control, uuid_owners, scene, full_snapshot=False)
         return False
 
+    def sync_images(self, control, uuid_owners, *, full_snapshot: bool = False, dirty_pointers=None) -> bool:
+        published = False
+        if dirty_pointers is not None and not full_snapshot:
+            for image in bpy.data.images:
+                if image.as_pointer() not in dirty_pointers:
+                    continue
+                if getattr(image, "type", "") in {"RENDER_RESULT", "COMPOSITING"}:
+                    continue
+                ensure_unique_uuid(image, uuid_owners)
+                payload = collect_image_update(image)
+                img_uuid = payload["image_uuid"]
+                sig = self.image_signature(payload)
+                if self.known_images.get(img_uuid) != sig:
+                    control.publish(payload)
+                    published = True
+                self.known_images[img_uuid] = sig
+            self.last_image_count = len(bpy.data.images)
+            return published
+        current = {}
+        for image in bpy.data.images:
+            if getattr(image, "type", "") in {"RENDER_RESULT", "COMPOSITING"}:
+                continue
+            ensure_unique_uuid(image, uuid_owners)
+            payload = collect_image_update(image)
+            img_uuid = payload["image_uuid"]
+            sig = self.image_signature(payload)
+            current[img_uuid] = sig
+            if full_snapshot or self.known_images.get(img_uuid) != sig:
+                control.publish(payload)
+                published = True
+        for stale_uuid in set(self.known_images) - set(current):
+            control.publish({"event": "IMAGE_DELETE", "image_uuid": stale_uuid})
+            published = True
+        self.known_images = current
+        self.last_image_count = len(bpy.data.images)
+        return published
+
+    def sync_armatures(
+        self, control, uuid_owners, depsgraph, scene, *, full_snapshot: bool = False, dirty_pointers=None
+    ) -> bool:
+        if scene is None:
+            return False
+        published = False
+        if dirty_pointers is not None and not full_snapshot:
+            for obj in scene.objects:
+                if obj.type != "ARMATURE" or obj.data is None:
+                    continue
+                if obj.as_pointer() not in dirty_pointers and obj.data.as_pointer() not in dirty_pointers:
+                    continue
+                ensure_unique_uuid(obj, uuid_owners)
+                ensure_unique_uuid(obj.data, uuid_owners)
+                payload = collect_armature_update(obj, depsgraph)
+                arm_uuid = payload["object_uuid"]
+                sig = self.armature_signature(payload)
+                if self.known_armatures.get(arm_uuid) != sig:
+                    control.publish(payload)
+                    published = True
+                self.known_armatures[arm_uuid] = sig
+            self.last_armature_count = len(bpy.data.armatures)
+            return published
+        current = {}
+        for obj in scene.objects:
+            if obj.type != "ARMATURE" or obj.data is None:
+                continue
+            ensure_unique_uuid(obj, uuid_owners)
+            ensure_unique_uuid(obj.data, uuid_owners)
+            payload = collect_armature_update(obj, depsgraph)
+            arm_uuid = payload["object_uuid"]
+            sig = self.armature_signature(payload)
+            current[arm_uuid] = sig
+            if full_snapshot or self.known_armatures.get(arm_uuid) != sig:
+                control.publish(payload)
+                published = True
+        for stale_uuid in set(self.known_armatures) - set(current):
+            control.publish({"event": "ARMATURE_DELETE", "object_uuid": stale_uuid})
+            published = True
+        self.known_armatures = current
+        self.last_armature_count = len(bpy.data.armatures)
+        return published
+
     def detect_collection_size_changes(self, scene, last_scene_object_count: int) -> None:
         if len(bpy.data.materials) != self.last_material_count:
             self.dirty_materials_full = True
+        if len(bpy.data.images) != self.last_image_count:
+            self.dirty_images_full = True
         if len(bpy.data.lights) != self.last_light_count:
             self.dirty_lights_full = True
+        if len(bpy.data.armatures) != self.last_armature_count:
+            self.dirty_armatures_full = True
         if len(scene.objects) != last_scene_object_count:
             self.dirty_scene_objects_full = True
 
@@ -366,6 +507,15 @@ class RenderInstancesSyncer:
 
     def flush_rest(self, control, uuid_owners, depsgraph, scene) -> tuple[bool, object]:
         published = False
+        if self.dirty_images or self.dirty_images_full:
+            dirty_pointers = self.dirty_images
+            full = self.dirty_images_full
+            self.dirty_images = set()
+            self.dirty_images_full = False
+            if full:
+                published = self.sync_images(control, uuid_owners, full_snapshot=False) or published
+            else:
+                published = self.sync_images(control, uuid_owners, dirty_pointers=dirty_pointers) or published
         if self.dirty_lights or self.dirty_lights_full:
             dirty_pointers = self.dirty_lights
             full = self.dirty_lights_full
@@ -377,6 +527,19 @@ class RenderInstancesSyncer:
             else:
                 published = (
                     self.sync_lights(control, uuid_owners, depsgraph, scene, dirty_pointers=dirty_pointers)
+                    or published
+                )
+        if self.dirty_armatures or self.dirty_armatures_full:
+            dirty_pointers = self.dirty_armatures
+            full = self.dirty_armatures_full
+            self.dirty_armatures = set()
+            self.dirty_armatures_full = False
+            depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
+            if full:
+                published = self.sync_armatures(control, uuid_owners, depsgraph, scene, full_snapshot=False) or published
+            else:
+                published = (
+                    self.sync_armatures(control, uuid_owners, depsgraph, scene, dirty_pointers=dirty_pointers)
                     or published
                 )
         if self.dirty_scene_objects or self.dirty_scene_objects_full:

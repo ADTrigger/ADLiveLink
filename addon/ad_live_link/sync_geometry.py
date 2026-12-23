@@ -110,6 +110,18 @@ class RenderGeometrySyncer:
         except Exception:
             return 0
 
+    @staticmethod
+    def _has_user_mesh_attributes(obj) -> bool:
+        mesh = getattr(obj, "data", None)
+        attrs = getattr(mesh, "attributes", None) if mesh is not None else None
+        if not attrs:
+            return False
+        for attr in attrs:
+            name = str(getattr(attr, "name", "") or "")
+            if name and not name.startswith(".") and name not in {"position", "material_index", "UVMap"}:
+                return True
+        return False
+
     def extract_for_single_object(
         self,
         control,
@@ -160,6 +172,10 @@ class RenderGeometrySyncer:
                 and mode_category in {"EDIT", "SCULPT", "POSE"}
                 and cached_topology is not None
                 and not materials_changed
+                and not (
+                    mode_category == "EDIT"
+                    and (len(getattr(obj, "vertex_groups", ()) or ()) > 0 or self._has_user_mesh_attributes(obj))
+                )
             )
             preserve_layers = (not try_light_mesh) and (depsgraph is not None)
             evaluated_mesh = (
@@ -229,7 +245,7 @@ class RenderGeometrySyncer:
         if empty_mesh:
             return "empty", None, None
 
-        if in_sculpt_mode and payload:
+        if (in_sculpt_mode or mode_category == "PAINT") and payload:
             payload_sig = (topology, zlib.crc32(payload))
             if self.sculpt_payload_hashes.get(mesh_uuid) == payload_sig:
                 return "unchanged", None, None

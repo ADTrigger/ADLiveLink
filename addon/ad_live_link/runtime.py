@@ -32,6 +32,7 @@ from .session_registry import remove_session, write_session
 from .sync_geometry import RenderGeometrySyncer
 from .sync_instances import RenderInstancesSyncer
 from .sync_scene import SceneMetaSyncer
+from .sync_ui_context import UIContextSyncer
 from .sync_viewport import ViewportSyncer
 from .transport import (
     ALL_TOPICS,
@@ -39,6 +40,7 @@ from .transport import (
     TOPIC_RENDER_GEOMETRY,
     TOPIC_RENDER_INSTANCES,
     TOPIC_SCENE_META,
+    TOPIC_UI_CONTEXT,
     TOPIC_VIEWPORT,
     ControlChannel,
     IncomingSharedMemoryCache,
@@ -59,6 +61,7 @@ from .writer import (
     apply_mesh_vertices_write,
     apply_modifier_write,
     apply_object_transform_write,
+    apply_read_image_pixels,
     apply_rna_property,
     apply_text_block_write,
     apply_world_write,
@@ -85,6 +88,7 @@ _WRITE_COMMAND_EVENTS = frozenset(
         "WRITE_BINARY_BLOB",
         "WRITE_RNA_PROPERTY",
         "READ_RNA_PROPERTY",
+        "READ_IMAGE_PIXELS",
         "EXEC_PYTHON",
     }
 )
@@ -150,6 +154,7 @@ class LiveLinkRuntime:
         self._instances_sync = RenderInstancesSyncer()
         self._geometry_sync = RenderGeometrySyncer()
         self._viewport_sync = ViewportSyncer()
+        self._ui_context_sync = UIContextSyncer()
         self._deferred_commands = []
         self._registered = False
         self._last_client_version = -1
@@ -191,6 +196,8 @@ class LiveLinkRuntime:
             return "EDIT"
         if mode.startswith("SCULPT"):
             return "SCULPT"
+        if mode.startswith("PAINT_"):
+            return "PAINT"
         if mode == "POSE":
             return "POSE"
         return "OTHER"
@@ -239,7 +246,14 @@ class LiveLinkRuntime:
                 "control_port": self.control.port,
                 "shared_memory": self.ring.name,
                 "shared_memory_size": self.ring.total_size,
-                "capabilities": ["app_message", "subscriptions", "mesh_attributes"],
+                "capabilities": [
+                    "app_message",
+                    "subscriptions",
+                    "mesh_attributes",
+                    "ui_context",
+                    "armatures",
+                    "images",
+                ],
             }
         )
         self.publish_scene_snapshot()
@@ -283,7 +297,7 @@ class LiveLinkRuntime:
         self._deferred_commands.clear()
         connected_ids = self.control.get_client_ids() if self.control is not None else []
         app_bus.detach_runtime(self.control)
-        self.control.stop()
+        stopped_cleanly = self.control.stop()
         pending_events = self.control.pop_client_events()
         notified_disconnected: set[int] = set()
         for ev, cid in pending_events:
@@ -293,13 +307,17 @@ class LiveLinkRuntime:
         for cid in connected_ids:
             if cid not in notified_disconnected:
                 app_bus.dispatch_client_event("disconnected", cid)
-        self.ring.close()
+        if stopped_cleanly:
+            self.ring.close()
+        else:
+            self.control.defer_ring_close()
         self.control = None
         self.ring = None
         self._scene_sync.reset(clear_poll=True)
         self._instances_sync.reset()
         self._geometry_sync.reset()
         self._viewport_sync.reset()
+        self._ui_context_sync.reset()
         self._uuid_owners.clear()
         clear_uuid_index()
         self._mesh_users.clear()
@@ -349,6 +367,8 @@ class LiveLinkRuntime:
                     self._structure_dirty = True
             if want_instances and isinstance(data_block, bpy.types.Material):
                 self._instances_sync.dirty_materials.add(data_block_ptr)
+            if want_instances and isinstance(data_block, bpy.types.Image):
+                self._instances_sync.dirty_images.add(data_block_ptr)
             if isinstance(data_block, bpy.types.ShaderNodeTree):
                 if want_instances:
                     for material in bpy.data.materials:
@@ -363,7 +383,10 @@ class LiveLinkRuntime:
                 self._scene_sync.dirty_world = True
             if want_instances and isinstance(data_block, bpy.types.Light):
                 self._instances_sync.dirty_lights.add(data_block_ptr)
-            if want_instances and isinstance(data_block, (bpy.types.Camera, bpy.types.Armature, bpy.types.Lattice)):
+            if want_instances and isinstance(data_block, bpy.types.Armature):
+                self._instances_sync.dirty_armatures.add(data_block_ptr)
+                self._instances_sync.dirty_scene_objects.add(data_block_ptr)
+            elif want_instances and isinstance(data_block, (bpy.types.Camera, bpy.types.Lattice)):
                 self._instances_sync.dirty_scene_objects.add(data_block_ptr)
             if want_geometry and isinstance(data_block, (bpy.types.Mesh, bpy.types.Curve, bpy.types.MetaBall)):
                 if update.is_updated_geometry or in_sculpt_mode:
@@ -379,6 +402,10 @@ class LiveLinkRuntime:
                 if data_block.type == "LIGHT":
                     if want_instances:
                         self._instances_sync.dirty_lights.add(data_block_ptr)
+                elif data_block.type == "ARMATURE":
+                    if want_instances:
+                        self._instances_sync.dirty_armatures.add(data_block_ptr)
+                        self._instances_sync.dirty_scene_objects.add(data_block_ptr)
                 elif data_block.type in MESH_CONVERTIBLE_TYPES or data_block.is_instancer:
                     if want_instances or want_geometry:
                         pointer = data_block.as_pointer()
@@ -694,6 +721,7 @@ class LiveLinkRuntime:
         want_meta = TOPIC_SCENE_META in target_topics
         want_instances = TOPIC_RENDER_INSTANCES in target_topics
         want_geometry = TOPIC_RENDER_GEOMETRY in target_topics
+        want_ui_context = TOPIC_UI_CONTEXT in target_topics
         if want_meta or want_instances or want_geometry:
             ensure_all_uuids()
             self._uuid_owners = build_uuid_owners()
@@ -705,6 +733,7 @@ class LiveLinkRuntime:
             depsgraph = bpy.context.evaluated_depsgraph_get()
             self._pending_source_updates.clear()
             if want_instances:
+                self._instances_sync.sync_images(self.control, self._uuid_owners, full_snapshot=True)
                 self._instances_sync.sync_materials(self.control, self._uuid_owners, full_snapshot=True)
             self._sync_evaluated_instances(
                 depsgraph,
@@ -715,6 +744,9 @@ class LiveLinkRuntime:
             )
             if want_instances:
                 self._instances_sync.sync_lights(self.control, self._uuid_owners, depsgraph, scene, full_snapshot=True)
+                self._instances_sync.sync_armatures(
+                    self.control, self._uuid_owners, depsgraph, scene, full_snapshot=True
+                )
                 self._instances_sync.sync_non_mesh_objects(
                     self.control, self._uuid_owners, depsgraph, scene, full_snapshot=True
                 )
@@ -725,6 +757,8 @@ class LiveLinkRuntime:
             self._last_scene_pointer = scene.as_pointer()
             self._was_non_object_mode = self._is_non_object_mode()
             self._structure_dirty = False
+        if want_ui_context:
+            self._ui_context_sync.publish_if_changed(self.control, force=True)
         self._pending_snapshot_topics.difference_update(target_topics)
         self._snapshot_pending = bool(self._pending_snapshot_topics)
 
@@ -744,6 +778,7 @@ class LiveLinkRuntime:
         if want_instances or want_geometry:
             depsgraph = bpy.context.evaluated_depsgraph_get()
             if want_instances:
+                self._instances_sync.sync_images(self.control, self._uuid_owners, full_snapshot=False)
                 self._instances_sync.sync_materials(self.control, self._uuid_owners, full_snapshot=False)
             self._sync_evaluated_instances(
                 depsgraph,
@@ -753,6 +788,9 @@ class LiveLinkRuntime:
             )
             if want_instances:
                 self._instances_sync.sync_lights(self.control, self._uuid_owners, depsgraph, scene, full_snapshot=False)
+                self._instances_sync.sync_armatures(
+                    self.control, self._uuid_owners, depsgraph, scene, full_snapshot=False
+                )
                 self._instances_sync.sync_non_mesh_objects(
                     self.control, self._uuid_owners, depsgraph, scene, full_snapshot=False
                 )
@@ -1083,6 +1121,9 @@ class LiveLinkRuntime:
                     elif ok and isinstance(_tgt, bpy.types.Object):
                         inst.dirty_modifiers.add(_tgt.as_pointer())
                 self._send_write_ack(client, command, ok, error, target_uuid, result=result)
+            elif event == "READ_IMAGE_PIXELS":
+                ok, error, img_uuid, result = apply_read_image_pixels(command, self.control)
+                self._send_write_ack(client, command, ok, error, img_uuid, result=result)
             elif event == "EXEC_PYTHON":
                 stdout = ""
                 result = None
@@ -1265,7 +1306,7 @@ class LiveLinkRuntime:
                     min(EDIT_MODE_MAX_FLUSH_INTERVAL, self._last_edit_extract_s * 1.5),
                 )
                 if now - self._last_edit_flush >= mode_interval:
-                    if want_geometry and mode_category == "SCULPT" and not self._pending_source_updates:
+                    if want_geometry and mode_category in {"SCULPT", "PAINT"} and not self._pending_source_updates:
                         active_obj = getattr(bpy.context, "active_object", None)
                         if active_obj is not None and active_obj.type == "MESH":
                             active_uuid = self._object_uuids.get(active_obj.as_pointer())
@@ -1286,6 +1327,8 @@ class LiveLinkRuntime:
             if self._scene_sync.sync_scene_info(self.control, self._uuid_owners, scene, full_snapshot=False):
                 did_flush = True
         if want_instances and self._instances_sync.poll_modifiers(self.control, self._uuid_owners, scene, now):
+            did_flush = True
+        if TOPIC_UI_CONTEXT in active_topics and self._ui_context_sync.poll(self.control, now):
             did_flush = True
         did_view = self.publish_view_update() if want_viewport else False
         consistency_interval = 0.25 if in_non_object_mode else 0.15
@@ -1362,6 +1405,8 @@ def on_frame_change(scene, depsgraph):
         active = runtime._active_topics()
         if active & {TOPIC_SCENE_META, TOPIC_RENDER_INSTANCES, TOPIC_RENDER_GEOMETRY}:
             runtime.publish_scene_updates(depsgraph)
+        if TOPIC_RENDER_INSTANCES in active and runtime._instances_sync.known_armatures:
+            runtime._instances_sync.dirty_armatures_full = True
         if TOPIC_VIEWPORT in active:
             runtime.publish_view_update()
         if TOPIC_SCENE_META in active:
@@ -1387,6 +1432,7 @@ def on_load_post(_dummy):
     runtime._geometry_sync.reset()
     runtime._scene_sync.reset()
     runtime._viewport_sync.reset()
+    runtime._ui_context_sync.reset()
     runtime._last_scene_pointer = None
     if runtime._registered and not bpy.app.timers.is_registered(_timer_tick):
         bpy.app.timers.register(_timer_tick, first_interval=0.05, persistent=True)

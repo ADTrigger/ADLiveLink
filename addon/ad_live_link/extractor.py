@@ -175,19 +175,91 @@ def _read_uv_layer_into(uv_layer, dst) -> None:
         uv_layer.data.foreach_get("uv", dst)
 
 
+_SKIP_GENERIC_ATTR_NAMES = frozenset({"position", "material_index"})
+
+# data_type -> (components, is_int, foreach_prop_name)
+_GENERIC_ATTR_SPECS = {
+    "FLOAT": (1, False, "value"),
+    "FLOAT2": (2, False, "vector"),
+    "FLOAT_VECTOR": (3, False, "vector"),
+    "QUATERNION": (4, False, "value"),
+    "INT": (1, True, "value"),
+    "INT8": (1, True, "value"),
+    "BOOLEAN": (1, True, "value"),
+}
+
+
+def _can_compute_tangents(mesh, has_uv: bool, loop_count: int, triangle_count: int) -> bool:
+    if not has_uv or loop_count <= 0 or triangle_count <= 0 or not hasattr(mesh, "calc_tangents"):
+        return False
+    poly_count = len(mesh.polygons)
+    if poly_count <= 0:
+        return False
+    if np is not None:
+        totals = np.empty(poly_count, dtype=np.uint32)
+        mesh.polygons.foreach_get("loop_total", totals)
+        return bool(np.all(totals <= 4))
+    return all(p.loop_total <= 4 for p in mesh.polygons)
+
+
+def _iter_generic_attributes(
+    mesh,
+    vertex_count: int,
+    loop_count: int,
+    poly_count: int,
+    triangle_count: int,
+    exclude_names: set[str],
+) -> list[tuple[object, str, str, str, int, bool, str, int, int]]:
+    """Return exportable generic mesh.attributes tuples:
+    (attr, name, domain, out_data_type, components, is_int, prop_name, src_count, out_count).
+    FACE-domain attributes are remapped to triangle_count on export.
+    """
+    attrs = getattr(mesh, "attributes", None)
+    if not attrs:
+        return []
+    result = []
+    for attr in attrs:
+        name = str(getattr(attr, "name", "") or "")
+        if not name or name.startswith(".") or name in _SKIP_GENERIC_ATTR_NAMES or name in exclude_names:
+            continue
+        domain = str(getattr(attr, "domain", "") or "")
+        data_type = str(getattr(attr, "data_type", "") or "")
+        spec = _GENERIC_ATTR_SPECS.get(data_type)
+        if spec is None:
+            continue
+        components, is_int, prop_name = spec
+        if domain == "POINT":
+            src_count = vertex_count
+            out_count = vertex_count
+        elif domain == "CORNER":
+            src_count = loop_count
+            out_count = loop_count
+        elif domain == "FACE":
+            src_count = poly_count
+            out_count = triangle_count
+        else:
+            continue
+        if src_count <= 0 or out_count <= 0 or len(attr.data) != src_count:
+            continue
+        out_dtype = "INT" if data_type == "INT8" else data_type
+        result.append((attr, name, domain, out_dtype, components, is_int, prop_name, src_count, out_count))
+    return result
+
+
 def _mesh_binary(
     mesh,
     target=None,
     scratch=None,
     vertex_weights: tuple[list[str], bytes, int] | None = None,
 ) -> tuple[bytearray | bytes | memoryview, dict]:
-    """Extract vertex coords, normals, indices, material indices, multi-layer UVs, color attributes, and vertex weights."""
+    """Extract vertex coords, normals, indices, material indices, multi-layer UVs, color attributes, vertex weights, prim_quads, tangents, and generic attributes."""
 
     mesh.calc_loop_triangles()
     vertex_count = len(mesh.vertices)
     triangle_count = len(mesh.loop_triangles)
     index_count = triangle_count * 3
     loop_count = len(mesh.loops)
+    poly_count = len(mesh.polygons)
 
     uv_layer, uv_layers_meta, extra_uv_layers = _iter_uv_layers(mesh, loop_count, triangle_count)
     has_uv = uv_layer is not None
@@ -195,9 +267,17 @@ def _mesh_binary(
 
     color_attrs = _iter_color_attributes(mesh, vertex_count, loop_count)
     has_corner_color = any(domain == "CORNER" for _, _, domain, _, _, _ in color_attrs)
-    need_triangle_loops = (has_uv or has_corner_color) and loop_count > 0 and triangle_count > 0
+
+    exclude_attr_names = {m["name"] for m in uv_layers_meta} | {name for _, name, _, _, _, _ in color_attrs}
+    generic_attrs = _iter_generic_attributes(
+        mesh, vertex_count, loop_count, poly_count, triangle_count, exclude_attr_names
+    )
+    has_corner_generic = any(domain == "CORNER" for _, _, domain, _, _, _, _, _, _ in generic_attrs)
+    need_triangle_loops = (has_uv or has_corner_color or has_corner_generic) and loop_count > 0 and triangle_count > 0
 
     vg_names, vw_bytes, vw_count = vertex_weights if vertex_weights is not None else ([], b"", 0)
+
+    has_tangents = _can_compute_tangents(mesh, has_uv, loop_count, triangle_count)
 
     coordinates_bytes = vertex_count * 12
     normals_bytes = (index_count * 12) if per_corner_normals else (vertex_count * 12)
@@ -208,6 +288,9 @@ def _mesh_binary(
     extra_uvs_bytes = len(extra_uv_layers) * loop_count * 8
     color_attributes_bytes = sum(count * 16 for _, _, _, count, _, _ in color_attrs)
     vertex_weights_bytes = len(vw_bytes)
+    prim_quads_bytes = (triangle_count * 16) if (triangle_count > 0 and poly_count > 0 and loop_count > 0) else 0
+    tangents_bytes = (loop_count * 16) if has_tangents else 0
+    generic_attributes_bytes = sum(out_count * components * 4 for _, _, _, _, components, _, _, _, out_count in generic_attrs)
 
     total_bytes = (
         coordinates_bytes
@@ -219,6 +302,9 @@ def _mesh_binary(
         + extra_uvs_bytes
         + color_attributes_bytes
         + vertex_weights_bytes
+        + prim_quads_bytes
+        + tangents_bytes
+        + generic_attributes_bytes
     )
 
     if np is not None:
@@ -273,6 +359,63 @@ def _mesh_binary(
         if vertex_weights_bytes:
             view[offset:offset + vertex_weights_bytes] = vw_bytes
             offset += vertex_weights_bytes
+        tri_poly_idx = None
+        if prim_quads_bytes:
+            tri_poly_idx = _scratch_array(scratch, "tri_poly_idx", triangle_count, np.uint32)
+            mesh.loop_triangles.foreach_get("polygon_index", tri_poly_idx)
+            poly_starts = _scratch_array(scratch, "poly_starts", poly_count, np.uint32)
+            poly_totals = _scratch_array(scratch, "poly_totals", poly_count, np.uint32)
+            mesh.polygons.foreach_get("loop_start", poly_starts)
+            mesh.polygons.foreach_get("loop_total", poly_totals)
+            loop_verts = _scratch_array(scratch, "loop_verts", loop_count, np.uint32)
+            mesh.loops.foreach_get("vertex_index", loop_verts)
+            pq = np.frombuffer(view[offset:offset + prim_quads_bytes], dtype=np.uint32).reshape(triangle_count, 4)
+            pq.fill(0)
+            pq[:, 3] = 0xFFFFFFFF
+            is_quad = poly_totals[tri_poly_idx] == 4
+            if np.any(is_quad):
+                q_starts = poly_starts[tri_poly_idx[is_quad]]
+                pq[is_quad, 0] = loop_verts[q_starts + 0]
+                pq[is_quad, 1] = loop_verts[q_starts + 1]
+                pq[is_quad, 2] = loop_verts[q_starts + 2]
+                pq[is_quad, 3] = loop_verts[q_starts + 3]
+            offset += prim_quads_bytes
+        if tangents_bytes:
+            tan_dst = np.frombuffer(view[offset:offset + tangents_bytes], dtype=np.float32).reshape(loop_count, 4)
+            try:
+                mesh.calc_tangents(uvmap=uv_layer.name)
+                t_xyz = _scratch_array(scratch, "loop_tangents", loop_count * 3, np.float32)
+                t_sign = _scratch_array(scratch, "loop_bitan_sign", loop_count, np.float32)
+                mesh.loops.foreach_get("tangent", t_xyz)
+                mesh.loops.foreach_get("bitangent_sign", t_sign)
+                tan_dst[:, :3] = t_xyz.reshape(loop_count, 3)
+                tan_dst[:, 3] = t_sign
+                if hasattr(mesh, "free_tangents"):
+                    mesh.free_tangents()
+            except RuntimeError:
+                tan_dst.fill(0.0)
+                tan_dst[:, 0] = 1.0
+                tan_dst[:, 3] = 1.0
+                has_tangents = False
+            offset += tangents_bytes
+        if generic_attributes_bytes:
+            for attr, _name, domain, _out_dtype, components, is_int, prop_name, src_count, out_count in generic_attrs:
+                attr_bytes = out_count * components * 4
+                np_dtype = np.int32 if is_int else np.float32
+                dst_arr = np.frombuffer(view[offset:offset + attr_bytes], dtype=np_dtype)
+                if domain == "FACE":
+                    if tri_poly_idx is None:
+                        tri_poly_idx = _scratch_array(scratch, "tri_poly_idx", triangle_count, np.uint32)
+                        mesh.loop_triangles.foreach_get("polygon_index", tri_poly_idx)
+                    src_arr = np.empty(src_count * components, dtype=np_dtype)
+                    attr.data.foreach_get(prop_name, src_arr)
+                    if components == 1:
+                        dst_arr[:] = src_arr[tri_poly_idx]
+                    else:
+                        dst_arr.reshape(out_count, components)[:] = src_arr.reshape(src_count, components)[tri_poly_idx]
+                else:
+                    attr.data.foreach_get(prop_name, dst_arr)
+                offset += attr_bytes
         payload: bytearray | bytes = buffer
     else:
         coordinates = array("f", [0.0]) * (vertex_count * 3)
@@ -319,6 +462,67 @@ def _mesh_binary(
             chunks.append(col.tobytes())
         if vertex_weights_bytes:
             chunks.append(vw_bytes)
+        tri_poly_idx_py = None
+        if prim_quads_bytes:
+            tri_poly_idx_py = array("I", [0]) * triangle_count
+            mesh.loop_triangles.foreach_get("polygon_index", tri_poly_idx_py)
+            poly_starts = array("I", [0]) * poly_count
+            poly_totals = array("I", [0]) * poly_count
+            mesh.polygons.foreach_get("loop_start", poly_starts)
+            mesh.polygons.foreach_get("loop_total", poly_totals)
+            loop_verts = array("I", [0]) * loop_count
+            mesh.loops.foreach_get("vertex_index", loop_verts)
+            pq = array("I", [0]) * (triangle_count * 4)
+            for t in range(triangle_count):
+                p_i = tri_poly_idx_py[t]
+                base_q = t * 4
+                if p_i < poly_count and poly_totals[p_i] == 4:
+                    ls = poly_starts[p_i]
+                    pq[base_q + 0] = loop_verts[ls + 0]
+                    pq[base_q + 1] = loop_verts[ls + 1]
+                    pq[base_q + 2] = loop_verts[ls + 2]
+                    pq[base_q + 3] = loop_verts[ls + 3]
+                else:
+                    pq[base_q + 3] = 0xFFFFFFFF
+            chunks.append(pq.tobytes())
+        if tangents_bytes:
+            tan_arr = array("f", [0.0]) * (loop_count * 4)
+            try:
+                mesh.calc_tangents(uvmap=uv_layer.name)
+                t_xyz = array("f", [0.0]) * (loop_count * 3)
+                t_sign = array("f", [0.0]) * loop_count
+                mesh.loops.foreach_get("tangent", t_xyz)
+                mesh.loops.foreach_get("bitangent_sign", t_sign)
+                for li in range(loop_count):
+                    tan_arr[li * 4 + 0] = t_xyz[li * 3 + 0]
+                    tan_arr[li * 4 + 1] = t_xyz[li * 3 + 1]
+                    tan_arr[li * 4 + 2] = t_xyz[li * 3 + 2]
+                    tan_arr[li * 4 + 3] = t_sign[li]
+                if hasattr(mesh, "free_tangents"):
+                    mesh.free_tangents()
+            except RuntimeError:
+                for li in range(loop_count):
+                    tan_arr[li * 4 + 0] = 1.0
+                    tan_arr[li * 4 + 3] = 1.0
+                has_tangents = False
+            chunks.append(tan_arr.tobytes())
+        if generic_attributes_bytes:
+            for attr, _name, domain, _out_dtype, components, is_int, prop_name, src_count, out_count in generic_attrs:
+                typecode = "i" if is_int else "f"
+                src_a = array(typecode, [0]) * (src_count * components)
+                attr.data.foreach_get(prop_name, src_a)
+                if domain == "FACE":
+                    if tri_poly_idx_py is None:
+                        tri_poly_idx_py = array("I", [0]) * triangle_count
+                        mesh.loop_triangles.foreach_get("polygon_index", tri_poly_idx_py)
+                    dst_a = array(typecode, [0]) * (out_count * components)
+                    for t in range(out_count):
+                        p_i = tri_poly_idx_py[t]
+                        for c in range(components):
+                            dst_a[t * components + c] = src_a[p_i * components + c]
+                    chunks.append(dst_a.tobytes())
+                else:
+                    chunks.append(src_a.tobytes())
         payload = b"".join(chunks)
         if target is not None:
             memoryview(target)[:len(payload)] = payload
@@ -336,6 +540,18 @@ def _mesh_binary(
         for attr, name, domain, count, is_active, is_render in color_attrs
     ]
     active_color_name = next((c["name"] for c in color_attributes_meta if c["active"]), "")
+
+    generic_attributes_meta = [
+        {
+            "name": name,
+            "domain": domain,
+            "data_type": out_dtype,
+            "components": components,
+            "count": out_count,
+            "bytes": out_count * components * 4,
+        }
+        for _attr, name, domain, out_dtype, components, _is_int, _prop, _sc, out_count in generic_attrs
+    ]
 
     metadata = {
         "vertex_count": vertex_count,
@@ -359,6 +575,11 @@ def _mesh_binary(
         "vertex_group_names": vg_names,
         "vertex_weight_count": vw_count,
         "vertex_weights_bytes": vertex_weights_bytes,
+        "prim_quads_bytes": prim_quads_bytes,
+        "has_tangents": has_tangents,
+        "tangents_bytes": tangents_bytes,
+        "generic_attributes": generic_attributes_meta,
+        "generic_attributes_bytes": generic_attributes_bytes,
         "triangulated": True,
     }
     return payload, metadata
@@ -372,13 +593,22 @@ def mesh_update_byte_size(mesh, vertex_weights: tuple[list[str], bytes, int] | N
     triangle_count = len(mesh.loop_triangles)
     index_count = triangle_count * 3
     loop_count = len(mesh.loops)
-    uv_layer, _uv_meta, extra_uv_layers = _iter_uv_layers(mesh, loop_count, triangle_count)
+    poly_count = len(mesh.polygons)
+    uv_layer, uv_layers_meta, extra_uv_layers = _iter_uv_layers(mesh, loop_count, triangle_count)
     has_uv = uv_layer is not None
     per_corner_normals = hasattr(mesh, "corner_normals") and loop_count > 0 and triangle_count > 0
     color_attrs = _iter_color_attributes(mesh, vertex_count, loop_count)
     has_corner_color = any(domain == "CORNER" for _, _, domain, _, _, _ in color_attrs)
-    need_triangle_loops = (has_uv or has_corner_color) and loop_count > 0 and triangle_count > 0
+    exclude_attr_names = {m["name"] for m in uv_layers_meta} | {name for _, name, _, _, _, _ in color_attrs}
+    generic_attrs = _iter_generic_attributes(
+        mesh, vertex_count, loop_count, poly_count, triangle_count, exclude_attr_names
+    )
+    has_corner_generic = any(domain == "CORNER" for _, _, domain, _, _, _, _, _, _ in generic_attrs)
+    need_triangle_loops = (has_uv or has_corner_color or has_corner_generic) and loop_count > 0 and triangle_count > 0
     vw_bytes_len = len(vertex_weights[1]) if vertex_weights is not None else 0
+    prim_quads_bytes = (triangle_count * 16) if (triangle_count > 0 and poly_count > 0 and loop_count > 0) else 0
+    tangents_bytes = (loop_count * 16) if _can_compute_tangents(mesh, has_uv, loop_count, triangle_count) else 0
+    generic_attributes_bytes = sum(out_count * components * 4 for _, _, _, _, components, _, _, _, out_count in generic_attrs)
     return (
         vertex_count * 12
         + (index_count * 12 if per_corner_normals else vertex_count * 12)
@@ -389,6 +619,9 @@ def mesh_update_byte_size(mesh, vertex_weights: tuple[list[str], bytes, int] | N
         + len(extra_uv_layers) * loop_count * 8
         + sum(count * 16 for _, _, _, count, _, _ in color_attrs)
         + vw_bytes_len
+        + prim_quads_bytes
+        + tangents_bytes
+        + generic_attributes_bytes
     )
 
 
@@ -539,15 +772,17 @@ def collect_instance_transform_update(instance) -> dict:
 
 
 def collect_material_update(material) -> dict:
-    """Extract placeholder material identity and basic PBR preview parameters."""
+    """Extract material identity, basic PBR preview parameters, and referenced image textures."""
 
     base_color = [float(c) for c in material.diffuse_color[:4]]
     metallic = float(getattr(material, "metallic", 0.0))
     roughness = float(getattr(material, "roughness", 0.5))
+    textures: list[dict] = []
     node_tree = getattr(material, "node_tree", None)
     if getattr(material, "use_nodes", False) and node_tree is not None:
+        found_bsdf = False
         for node in node_tree.nodes:
-            if node.type == "BSDF_PRINCIPLED":
+            if not found_bsdf and node.type == "BSDF_PRINCIPLED":
                 bc = node.inputs.get("Base Color")
                 if bc is not None and hasattr(bc, "default_value"):
                     base_color = [float(c) for c in bc.default_value[:4]]
@@ -557,7 +792,21 @@ def collect_material_update(material) -> dict:
                 rgh = node.inputs.get("Roughness")
                 if rgh is not None and hasattr(rgh, "default_value"):
                     roughness = float(rgh.default_value)
-                break
+                found_bsdf = True
+            elif node.type == "TEX_IMAGE":
+                img = getattr(node, "image", None)
+                if img is not None:
+                    cs = getattr(img, "colorspace_settings", None)
+                    textures.append(
+                        {
+                            "node_name": str(node.name),
+                            "image_uuid": ensure_uuid(img),
+                            "image_name": str(img.name),
+                            "colorspace": str(getattr(cs, "name", "") or "") if cs is not None else "",
+                            "projection": str(getattr(node, "projection", "FLAT") or "FLAT"),
+                            "extension": str(getattr(node, "extension", "REPEAT") or "REPEAT"),
+                        }
+                    )
     return {
         "event": "MATERIAL_UPDATE",
         "material_uuid": ensure_uuid(material),
@@ -566,7 +815,74 @@ def collect_material_update(material) -> dict:
         "metallic": metallic,
         "roughness": roughness,
         "use_nodes": bool(getattr(material, "use_nodes", False)),
+        "textures": textures,
         "custom_properties": collect_custom_properties(material),
+    }
+
+
+def collect_image_update(image) -> dict:
+    """Extract lightweight image/texture index metadata (without pixel data)."""
+
+    raw_path = str(getattr(image, "filepath", "") or "")
+    abs_path = ""
+    if raw_path:
+        try:
+            abs_path = str(bpy.path.abspath(raw_path) or "")
+        except Exception:
+            abs_path = raw_path
+    size = getattr(image, "size", (0, 0))
+    width = int(size[0]) if len(size) >= 1 else 0
+    height = int(size[1]) if len(size) >= 2 else 0
+    cs = getattr(image, "colorspace_settings", None)
+    return {
+        "event": "IMAGE_UPDATE",
+        "image_uuid": ensure_uuid(image),
+        "name": str(image.name),
+        "filepath": abs_path,
+        "filepath_raw": raw_path,
+        "source": str(getattr(image, "source", "FILE") or "FILE"),
+        "file_format": str(getattr(image, "file_format", "") or ""),
+        "width": width,
+        "height": height,
+        "channels": int(getattr(image, "channels", 4) or 4),
+        "is_float": bool(getattr(image, "is_float", False)),
+        "packed": getattr(image, "packed_file", None) is not None,
+        "colorspace": str(getattr(cs, "name", "") or "") if cs is not None else "",
+        "alpha_mode": str(getattr(image, "alpha_mode", "STRAIGHT") or "STRAIGHT"),
+    }
+
+
+def collect_armature_update(obj, depsgraph=None) -> dict:
+    """Extract armature hierarchy, rest (bind) matrices, and evaluated pose matrices."""
+
+    evaluated_obj = obj.evaluated_get(depsgraph) if depsgraph is not None else obj
+    armature = obj.data
+    pose = getattr(evaluated_obj, "pose", None)
+    pose_bones = pose.bones if pose is not None else None
+    bones_out: list[dict] = []
+    if armature is not None:
+        for bone in armature.bones:
+            rest_mat = _matrix_values(bone.matrix_local)
+            p_bone = pose_bones.get(bone.name) if pose_bones is not None else None
+            pose_mat = _matrix_values(p_bone.matrix) if p_bone is not None else rest_mat
+            bones_out.append(
+                {
+                    "name": str(bone.name),
+                    "parent": str(bone.parent.name) if bone.parent is not None else None,
+                    "use_deform": bool(getattr(bone, "use_deform", True)),
+                    "head": [float(v) for v in bone.head_local[:3]],
+                    "tail": [float(v) for v in bone.tail_local[:3]],
+                    "rest_matrix": rest_mat,
+                    "pose_matrix": pose_mat,
+                }
+            )
+    return {
+        "event": "ARMATURE_UPDATE",
+        "object_uuid": ensure_uuid(obj),
+        "data_uuid": ensure_uuid(armature) if armature is not None else "",
+        "name": str(obj.name),
+        "matrix_world": _matrix_values(evaluated_obj.matrix_world),
+        "bones": bones_out,
     }
 
 

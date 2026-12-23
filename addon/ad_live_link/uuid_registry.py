@@ -46,6 +46,8 @@ def _all_data_blocks() -> Iterable:
         bpy.data.cameras,
         bpy.data.curves,
         bpy.data.node_groups,
+        bpy.data.armatures,
+        bpy.data.images,
     )
     for collection in collections:
         yield from collection

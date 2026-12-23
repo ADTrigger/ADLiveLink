@@ -85,6 +85,16 @@ class InstanceData:
 
 
 @dataclass(slots=True)
+class MaterialTextureRef:
+    node_name: str
+    image_uuid: str
+    image_name: str = ""
+    colorspace: str = ""
+    projection: str = "FLAT"
+    extension: str = "REPEAT"
+
+
+@dataclass(slots=True)
 class MaterialData:
     material_uuid: str
     name: str
@@ -92,7 +102,73 @@ class MaterialData:
     metallic: float = 0.0
     roughness: float = 0.5
     use_nodes: bool = False
+    textures: list[MaterialTextureRef] = field(default_factory=list)
     custom_properties: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ImageData:
+    image_uuid: str
+    name: str
+    filepath: str = ""
+    filepath_raw: str = ""
+    source: str = "FILE"
+    file_format: str = ""
+    width: int = 0
+    height: int = 0
+    channels: int = 4
+    is_float: bool = False
+    packed: bool = False
+    colorspace: str = ""
+    alpha_mode: str = "STRAIGHT"
+
+
+@dataclass(slots=True)
+class BoneData:
+    name: str
+    parent: str | None = None
+    use_deform: bool = True
+    head: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    tail: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rest_matrix: np.ndarray = field(default_factory=lambda: np.eye(4, dtype=np.float32))
+    pose_matrix: np.ndarray = field(default_factory=lambda: np.eye(4, dtype=np.float32))
+
+
+@dataclass(slots=True)
+class ArmatureData:
+    object_uuid: str
+    data_uuid: str
+    name: str
+    matrix_world: np.ndarray = field(default_factory=lambda: np.eye(4, dtype=np.float32))
+    bones: list[BoneData] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class NodeEditorContext:
+    tree_type: str = ""
+    tree_name: str = ""
+    active_node: str = ""
+    selected_nodes: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class UIContextData:
+    mode: str = "OBJECT"
+    workspace: str = ""
+    active_object_uuid: str | None = None
+    active_object_name: str = ""
+    selected_object_uuids: list[str] = field(default_factory=list)
+    active_material_index: int = -1
+    active_material_uuid: str | None = None
+    active_modifier: str = ""
+    active_shape_key: str = ""
+    active_vertex_group: str = ""
+    active_uv_layer: str = ""
+    active_color_attribute: str = ""
+    active_bone: str = ""
+    selected_bones: list[str] = field(default_factory=list)
+    properties_tabs: list[str] = field(default_factory=list)
+    node_editor: NodeEditorContext | None = None
 
 
 @dataclass(slots=True)
@@ -219,12 +295,15 @@ class SceneSnapshot:
     meshes: dict[str, MeshData] = field(default_factory=dict)
     instances: dict[str, InstanceData] = field(default_factory=dict)
     materials: dict[str, MaterialData] = field(default_factory=dict)
+    images: dict[str, ImageData] = field(default_factory=dict)
     lights: dict[str, LightData] = field(default_factory=dict)
+    armatures: dict[str, ArmatureData] = field(default_factory=dict)
     scene_objects: dict[str, SceneObjectData] = field(default_factory=dict)
     modifiers: dict[str, list[ModifierData]] = field(default_factory=dict)
     world: WorldData | None = field(default_factory=WorldData)
     view: ViewState = field(default_factory=ViewState)
     scene_info: SceneInfo = field(default_factory=SceneInfo)
+    ui_context: UIContextData = field(default_factory=UIContextData)
     frame: int = 0
     protocol_version: int = 2
     capabilities: frozenset[str] = frozenset()

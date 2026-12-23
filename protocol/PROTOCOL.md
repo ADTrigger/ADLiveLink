@@ -34,8 +34,13 @@ Each active Blender instance writes `<pid>.json`:
 | `OBJECT_TRANSFORM` | `object_uuid`, `matrix_world` | None |
 | `OBJECT_MODIFIERS_UPDATE` | `object_uuid`, `object_name`, `modifiers` (`[{index, name, type, show_viewport, show_render, show_in_editmode, show_on_cage, is_active, properties, optional node_group_uuid/node_group_name/node_inputs}]`) | None |
 | `OBJECT_DELETE` | `object_uuid` | None |
-| `MATERIAL_UPDATE` | `material_uuid`, `name`, `base_color` (`float[4]`), `metallic`, `roughness`, `use_nodes`, `custom_properties` (`dict`) | None |
+| `MATERIAL_UPDATE` | `material_uuid`, `name`, `base_color` (`float[4]`), `metallic`, `roughness`, `use_nodes`, `textures` (`[{node_name, image_uuid, image_name, colorspace, projection, extension}]`), `custom_properties` (`dict`) | None |
 | `MATERIAL_DELETE` | `material_uuid` | None |
+| `IMAGE_UPDATE` | `image_uuid`, `name`, `filepath`, `filepath_raw`, `source`, `file_format`, `width`, `height`, `channels`, `is_float`, `packed`, `colorspace`, `alpha_mode` | None (index metadata only; use `READ_IMAGE_PIXELS` for pixels) |
+| `IMAGE_DELETE` | `image_uuid` | None |
+| `ARMATURE_UPDATE` | `object_uuid`, `data_uuid`, `name`, `matrix_world` (`float[16]`), `bones` (`[{name, parent, use_deform, head[3], tail[3], rest_matrix[16], pose_matrix[16]}]`) | None |
+| `ARMATURE_DELETE` | `object_uuid` | None |
+| `UI_CONTEXT_UPDATE` | `mode`, `workspace`, `active_object_uuid`, `active_object_name`, `selected_object_uuids`, `active_material_index`, `active_material_uuid`, `active_modifier`, `active_shape_key`, `active_vertex_group`, `active_uv_layer`, `active_color_attribute`, `active_bone`, `selected_bones`, `properties_tabs`, `node_editor` (`{tree_type, tree_name, active_node, selected_nodes}` or `null`) | None |
 | `WRITE_ACK` | `command`, `ok` (`bool`), `uuid`, optional `request_id`, optional `error`, optional `result` (any JSON), optional `stdout` (sent only to requesting client) | None |
 | `WORLD_CLEARED` | none | The active scene no longer has a World; clients should drop their environment instead of keeping the previous one |
 | `LIGHT_UPDATE` | `object_uuid`, `data_uuid`, `name`, `light_type`, `color` (`float[3]`), `energy`, `matrix_world`, type-specific params | None |
@@ -51,10 +56,11 @@ Each active Blender instance writes `<pid>.json`:
   - Supported topics:
     - `app_message`: `APP_MESSAGE` (directed `WRITE_ACK` and `READY` are always delivered regardless of subscriptions).
     - `scene_meta`: `SCENE_UPDATE`, `FRAME_CHANGE`, `WORLD_UPDATE`, `WORLD_CLEARED`, `SCENE_LOADED`.
-    - `render_instances`: `INSTANCE_UPDATE`, `OBJECT_TRANSFORM`, `OBJECT_MODIFIERS_UPDATE`, `OBJECT_DELETE`, `SCENE_OBJECT_UPDATE`, `MATERIAL_UPDATE`, `MATERIAL_DELETE`, `LIGHT_UPDATE`, `LIGHT_DELETE`.
+    - `render_instances`: `INSTANCE_UPDATE`, `OBJECT_TRANSFORM`, `OBJECT_MODIFIERS_UPDATE`, `OBJECT_DELETE`, `SCENE_OBJECT_UPDATE`, `MATERIAL_UPDATE`, `MATERIAL_DELETE`, `IMAGE_UPDATE`, `IMAGE_DELETE`, `LIGHT_UPDATE`, `LIGHT_DELETE`, `ARMATURE_UPDATE`, `ARMATURE_DELETE`.
     - `render_geometry`: `MESH_UPDATE`, `MESH_VERTICES_UPDATE`, `MESH_DELETE` (triggers evaluated mesh extraction and shared-memory mailbox writes).
     - `viewport`: `VIEW_UPDATE` (60Hz 3D viewport camera tracking).
-    - `all`: Shorthand expanding to all 5 topics above. Newly connected clients default to `all` for full backward compatibility.
+    - `ui_context`: `UI_CONTEXT_UPDATE` (active/selected objects, mode, active modifier/material/shape key/vertex group/UV/color/bone, Properties tabs, active Node Editor tree & nodes).
+    - `all`: Shorthand expanding to all 6 topics above. Newly connected clients default to `all` for full backward compatibility.
   - Recommended immediately after `READY` and before `REQUEST_SNAPSHOT`.
   - When `request_id` is present, Blender replies with a directed `WRITE_ACK` (`command: "SET_SUBSCRIPTIONS"`, `ok: true`, `result: {"topics": [...]}`). Unknown topic names return `ok: false` with an explanatory `error`.
   - Blender lazily gates depsgraph extraction, `to_mesh()`, and viewport draw hooks by the union of all connected clients' active topics.
@@ -84,6 +90,7 @@ Each active Blender instance writes `<pid>.json`:
 - `{"event":"WRITE_BINARY_BLOB","target_type":"...","uuid":"...","key":"...","size":N,"shared_memory":{...}}\n`: Store raw bytes as an ID property (persisted in the `.blend`; falls back to base64 string `<key>__b64` if bytes IDProperties are unavailable). `"delete":true` removes it. Ack `result`: `{storage,size}`.
 - `{"event":"WRITE_RNA_PROPERTY","target_type":"...","uuid":"...","data_path":"modifiers['Sub'].levels","value":3}\n`: Set any RNA / ID property through a Python-style path (`attr`, `['key']`, `[index]` steps; e.g. `location[2]`, `["my_prop"]`, `node_tree.nodes['Principled BSDF'].inputs['Roughness'].default_value`). `value` may be `{"$ref":{"target_type":...,"uuid":...}}` to assign a datablock pointer. Ack `result`: the value read back.
 - `{"event":"READ_RNA_PROPERTY", ... "data_path":"..."}\n`: Same addressing, returns the current value in ack `result`.
+- `{"event":"READ_IMAGE_PIXELS","image_uuid":"...","mode":"rgba8|rgba32f|packed","request_id":"..."}\n`: On-demand read of an image's pixel buffer (`rgba8` = `uint8[H*W*4]`, `rgba32f` = `float32[H*W*4]`) or raw `packed` file bytes. Optional `image_name` fallback and `inline_base64: true`. Ack `result` carries `{image_uuid, name, width, height, channels, format, colorspace, file_format, size}` plus a `shared_memory` mailbox descriptor (or `data_b64` when `inline_base64: true`).
 - `{"event":"EXEC_PYTHON","code":"...","args":<json>}\n`: Execute a script on Blender's main thread with `bpy`, `args`, `scene`, `payload` (bytes from optional `shared_memory`) in scope; assign `result` to return JSON-able data. Ack carries `result` and captured `stdout`. **Disabled by default**: enable *Allow remote script execution* in the ADLiveLink add-on preferences, otherwise the ack is `ok:false` with an explanatory `error`.
 
 ### Transient application messaging (`APP_MESSAGE`)
@@ -111,8 +118,11 @@ Starting at `shared_memory.offset`, all sections are packed contiguously in litt
    - `offsets`: `uint32[vertex_count + 1]` — vertex `v` owns entries `[offsets[v], offsets[v + 1])`.
    - `weights`: `float32[N]` — non-zero weights (4-byte aligned right after `offsets`).
    - `group_indices`: `uint16[N]` — index into `mesh.vertex_group_names` (supports up to 65,535 groups).
+10. `prim_quads` (optional, `prim_quads_bytes = T * 16`): `uint32[triangle_count * 4]` CCW quad vertex indices `(v0, v1, v2, v3)` per triangle; non-quad triangles (3-gons and N-gons) store sentinel `v3 = 0xFFFFFFFF`.
+11. `tangents` (optional, `has_tangents == true`, `tangents_bytes = L * 16`): MikkTSpace per-loop tangent vectors packed as `float32[loop_count * 4]` `(tx, ty, tz, bitangent_sign)` indexed via `triangle_loops` (computed when `has_uv == true` and all polygons have `<= 4` corners).
+12. `generic_attributes` (optional, `generic_attributes_bytes = sum(attr.bytes)`): contiguous 4-byte-aligned buffers for each user `mesh.attributes` entry listed in `mesh.generic_attributes` (`[{"name", "domain", "data_type", "components", "count", "bytes"}, ...]`), excluding built-ins (`position`, `material_index`, dot-prefixed internals, UV layers, and color attributes). Supports domains `POINT` (`count = V`), `CORNER` (`count = L`), and `FACE` (remapped to `count = T` triangles), and types `FLOAT`, `FLOAT2`, `FLOAT_VECTOR`, `QUATERNION` (packed as `float32`) as well as `INT`, `BOOLEAN` (packed as `int32`).
 
-Sections 7–9 are strictly trailing and backward-compatible: older clients that only read sections 1–6 continue to work unchanged, and `READY.capabilities` advertises `"mesh_attributes"` when supported.
+Sections 7–12 are strictly trailing and backward-compatible: older clients that only read earlier sections continue to work unchanged, and `READY.capabilities` advertises `"mesh_attributes"` when supported.
 
 ## 5. Shared Memory Payload Transport
 
