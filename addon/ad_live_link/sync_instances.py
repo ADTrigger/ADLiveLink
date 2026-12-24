@@ -14,6 +14,7 @@ from .extractor import (
     collect_material_update,
     collect_object_modifiers_update,
     collect_scene_object_update,
+    fast_value_signature,
 )
 from .uuid_registry import ensure_unique_uuid
 
@@ -76,6 +77,12 @@ class RenderInstancesSyncer:
         self.last_modifiers_poll = 0.0
         self.last_modifiers_deep_poll = 0.0
 
+    def prepare_for_history_transition(self) -> None:
+        """Drop pointer-keyed caches invalidated by Undo/Redo while keeping UUID-keyed signatures."""
+        self.known_instances.clear()
+        self.modifier_quick.clear()
+        self.clear_dirty()
+
     def clear_dirty(self) -> None:
         self.dirty_materials.clear()
         self.dirty_materials_full = False
@@ -121,17 +128,17 @@ class RenderInstancesSyncer:
     @staticmethod
     def material_signature(payload: dict) -> tuple:
         custom_props = payload.get("custom_properties") or {}
-        custom_json = json.dumps(custom_props, sort_keys=True, separators=(",", ":")) if custom_props else ""
+        custom_sig = fast_value_signature(custom_props) if custom_props else ()
         textures = payload.get("textures") or []
-        tex_json = json.dumps(textures, sort_keys=True, separators=(",", ":")) if textures else ""
+        tex_sig = fast_value_signature(textures) if textures else ()
         return (
             payload["name"],
             tuple(payload["base_color"]),
             payload["metallic"],
             payload["roughness"],
             payload["use_nodes"],
-            tex_json,
-            custom_json,
+            tex_sig,
+            custom_sig,
         )
 
     @staticmethod

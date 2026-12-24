@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
-
-from .extractor import collect_scene_update, collect_world_update
+from .extractor import collect_scene_update, collect_world_update, fast_value_signature
 from .uuid_registry import ensure_unique_uuid
 
 
@@ -50,7 +48,7 @@ class SceneMetaSyncer:
     @staticmethod
     def scene_info_signature(payload: dict) -> tuple:
         custom_props = payload.get("custom_properties") or {}
-        custom_json = json.dumps(custom_props, sort_keys=True, separators=(",", ":")) if custom_props else ""
+        custom_sig = fast_value_signature(custom_props) if custom_props else ()
         return (
             payload["scene_uuid"],
             payload["name"],
@@ -75,7 +73,7 @@ class SceneMetaSyncer:
             payload["look"],
             payload["exposure"],
             payload["gamma"],
-            custom_json,
+            custom_sig,
         )
 
     def sync_world(self, control, uuid_owners, scene, *, full_snapshot: bool = False) -> bool:

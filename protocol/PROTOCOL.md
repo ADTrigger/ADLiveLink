@@ -26,7 +26,7 @@ Each active Blender instance writes `<pid>.json`:
 |---|---|---|
 | `READY` | `protocol_version` (2), `control_host`, `control_port`, `shared_memory`, `shared_memory_size` (bytes; clients must map exactly this size), optional `capabilities` (e.g. `["app_message", "subscriptions"]`) | None |
 | `SCENE_LOADED` | — | None (client should clear prior scene state) |
-| `VIEW_UPDATE` | `source`, `projection` (`PERSP`/`ORTHO`), `matrix_world` (`float[16]` row-major), `fov_degrees`, `lens_mm`, `sensor_width_mm`, `ortho_scale`, `clip_start`, `clip_end` | None |
+| `VIEW_UPDATE` | `source`, `projection` (`PERSP`/`ORTHO`), `matrix_world` (`float[16]` row-major), optional `projection_matrix` (`float[16]` row-major OpenGL NDC), `fov_degrees`, `lens_mm`, `sensor_width_mm`, `ortho_scale`, `clip_start`, `clip_end` | None |
 | `MESH_UPDATE` | `mesh_uuid`, `mesh` (`vertex_count`, `index_count`, `triangle_count`, `loop_count`, `has_uv`, `per_corner_normals`, `*_bytes`), `shared_memory` (`offset`, `size`, `slot`) | 6-section contiguous binary layout (see below) |
 | `MESH_VERTICES_UPDATE` | `mesh_uuid`, `vertex_count`, `coordinates_bytes`, `shared_memory` (`offset`, `size`, `slot`) | `float32[V*3]` positions only |
 | `MESH_DELETE` | `mesh_uuid` | None |

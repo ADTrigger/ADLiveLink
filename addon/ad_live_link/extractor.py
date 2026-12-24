@@ -61,6 +61,21 @@ def _to_json_compatible(value):
     return None
 
 
+def fast_value_signature(value):
+    """Build a compact hashable signature without JSON re-serialization or string escaping."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return (type(value), value)
+    if isinstance(value, str):
+        if len(value) > 128:
+            return ("s", len(value), hash(value))
+        return value
+    if isinstance(value, dict):
+        return ("d", tuple((str(k), fast_value_signature(value[k])) for k in sorted(value.keys())))
+    if isinstance(value, (list, tuple)):
+        return ("l", tuple(fast_value_signature(item) for item in value))
+    return ("o", str(value))
+
+
 def collect_custom_properties(data_block) -> dict:
     """Extract user-defined JSON-serializable IDProperties from a Blender datablock."""
 

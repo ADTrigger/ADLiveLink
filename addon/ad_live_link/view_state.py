@@ -21,29 +21,76 @@ def _perspective_fov(lens: float, sensor_width: float) -> float:
     return math.degrees(2.0 * math.atan(sensor_width / (2.0 * lens)))
 
 
-def _camera_signature(camera_object, source: str) -> tuple:
+def _is_valid_projection_matrix(matrix) -> bool:
+    if matrix is None:
+        return False
+    try:
+        return abs(float(matrix[0][0])) > 1e-6 and abs(float(matrix[1][1])) > 1e-6
+    except (IndexError, TypeError, ValueError):
+        return False
+
+
+def _calc_scene_camera_projection(camera_object, scene):
+    try:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        if depsgraph is None:
+            return None
+        eval_cam = camera_object.evaluated_get(depsgraph)
+        render = getattr(scene, "render", None)
+        if render is not None:
+            scale = float(getattr(render, "resolution_percentage", 100)) / 100.0
+            x = max(1, int(round(float(render.resolution_x) * scale)))
+            y = max(1, int(round(float(render.resolution_y) * scale)))
+            scale_x = float(getattr(render, "pixel_aspect_x", 1.0))
+            scale_y = float(getattr(render, "pixel_aspect_y", 1.0))
+        else:
+            x, y, scale_x, scale_y = 1920, 1080, 1.0, 1.0
+        proj = eval_cam.calc_matrix_camera(depsgraph, x=x, y=y, scale_x=scale_x, scale_y=scale_y)
+        return proj if _is_valid_projection_matrix(proj) else None
+    except Exception:
+        return None
+
+
+def _camera_signature(camera_object, source: str, scene=None, window_matrix=None) -> tuple:
     camera = camera_object.data
+    render = getattr(scene, "render", None) if scene is not None else None
+    render_sig = (
+        int(render.resolution_x),
+        int(render.resolution_y),
+        int(render.resolution_percentage),
+        float(render.pixel_aspect_x),
+        float(render.pixel_aspect_y),
+    ) if render is not None else None
+    proj_sig = _matrix_signature(window_matrix) if _is_valid_projection_matrix(window_matrix) else None
     return (
         source,
         camera.type,
         _matrix_signature(camera_object.matrix_world),
         float(camera.lens),
         float(camera.sensor_width),
+        float(camera.sensor_height),
+        str(getattr(camera, "sensor_fit", "AUTO")),
+        float(getattr(camera, "shift_x", 0.0)),
+        float(getattr(camera, "shift_y", 0.0)),
         float(camera.ortho_scale) if camera.type == "ORTHO" else 0.0,
         float(camera.clip_start),
         float(camera.clip_end),
+        render_sig,
+        proj_sig,
     )
 
 
-def _camera_state(camera_object, source: str, scene) -> dict:
+def _camera_state(camera_object, source: str, scene, window_matrix=None) -> dict:
     camera = camera_object.data
     sensor_width = float(camera.sensor_width)
     lens = float(camera.lens)
     frame = camera.view_frame(scene=scene)
     depth = abs(float(frame[0].z))
-    half_width = max(abs(float(corner.x)) for corner in frame)
-    fov_degrees = math.degrees(2.0 * math.atan(half_width / depth)) if depth else _perspective_fov(lens, sensor_width)
-    return {
+    xs = [float(corner.x) for corner in frame]
+    half_width = 0.5 * (max(xs) - min(xs))
+    fov_degrees = math.degrees(2.0 * math.atan(half_width / depth)) if depth > 1e-6 else _perspective_fov(lens, sensor_width)
+    proj_matrix = window_matrix if _is_valid_projection_matrix(window_matrix) else _calc_scene_camera_projection(camera_object, scene)
+    state = {
         "event": "VIEW_UPDATE",
         "source": source,
         "projection": "ORTHO" if camera.type == "ORTHO" else "PERSP",
@@ -55,6 +102,9 @@ def _camera_state(camera_object, source: str, scene) -> dict:
         "clip_start": float(camera.clip_start),
         "clip_end": float(camera.clip_end),
     }
+    if _is_valid_projection_matrix(proj_matrix):
+        state["projection_matrix"] = _matrix_values(proj_matrix)
+    return state
 
 
 def apply_view_state_write(command: dict, scene) -> tuple[bool, str, object | None, str]:
@@ -230,11 +280,12 @@ def collect_view_state_if_changed(scene, last_signature: tuple | None = None) ->
     if best_space is not None and best_region_3d is not None:
         space = best_space
         region_3d = best_region_3d
+        window_matrix = getattr(region_3d, "window_matrix", None)
         if region_3d.view_perspective == "CAMERA" and scene.camera is not None:
-            signature = _camera_signature(scene.camera, "VIEWPORT_CAMERA")
+            signature = _camera_signature(scene.camera, "VIEWPORT_CAMERA", scene=scene, window_matrix=window_matrix)
             if signature == last_signature:
                 return signature, None
-            return signature, _camera_state(scene.camera, "VIEWPORT_CAMERA", scene)
+            return signature, _camera_state(scene.camera, "VIEWPORT_CAMERA", scene, window_matrix=window_matrix)
 
         view_matrix = region_3d.view_matrix
         lens = float(space.lens)
@@ -242,6 +293,7 @@ def collect_view_state_if_changed(scene, last_signature: tuple | None = None) ->
         ortho_scale = float(region_3d.view_distance) if perspective == "ORTHO" else 0.0
         clip_start = float(space.clip_start)
         clip_end = float(space.clip_end)
+        proj_sig = _matrix_signature(window_matrix) if _is_valid_projection_matrix(window_matrix) else None
         signature = (
             "VIEWPORT",
             perspective,
@@ -250,6 +302,7 @@ def collect_view_state_if_changed(scene, last_signature: tuple | None = None) ->
             ortho_scale,
             clip_start,
             clip_end,
+            proj_sig,
         )
         if signature == last_signature:
             return signature, None
@@ -259,7 +312,7 @@ def collect_view_state_if_changed(scene, last_signature: tuple | None = None) ->
         except ValueError:
             matrix_world = None
         if matrix_world is not None:
-            sensor_width = 32.0
+            sensor_width = 36.0
             state = {
                 "event": "VIEW_UPDATE",
                 "source": "VIEWPORT",
@@ -272,10 +325,12 @@ def collect_view_state_if_changed(scene, last_signature: tuple | None = None) ->
                 "clip_start": clip_start,
                 "clip_end": clip_end,
             }
+            if _is_valid_projection_matrix(window_matrix):
+                state["projection_matrix"] = _matrix_values(window_matrix)
             return signature, state
 
     if scene.camera is not None:
-        signature = _camera_signature(scene.camera, "CAMERA")
+        signature = _camera_signature(scene.camera, "CAMERA", scene=scene)
         if signature == last_signature:
             return signature, None
         return signature, _camera_state(scene.camera, "CAMERA", scene)

@@ -1653,6 +1653,7 @@ class LiveLinkClient:
                     source=str(msg.get("source", "")),
                     orthographic=(msg.get("projection") == "ORTHO"),
                     matrix_world=_to_mat4(msg["matrix_world"]) if "matrix_world" in msg else np.eye(4, dtype=np.float32),
+                    projection_matrix=_to_mat4(msg["projection_matrix"]) if "projection_matrix" in msg else None,
                     fov_degrees=float(msg.get("fov_degrees", 45.0)),
                     lens_mm=float(msg.get("lens_mm", 50.0)),
                     sensor_width_mm=float(msg.get("sensor_width_mm", 36.0)),

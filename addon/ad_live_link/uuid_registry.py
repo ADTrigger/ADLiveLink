@@ -53,6 +53,22 @@ def _all_data_blocks() -> Iterable:
         yield from collection
 
 
+def ensure_all_uuids_and_owners() -> tuple[dict[str, int], dict[str, object]]:
+    """Single-pass UUID assignment, deduplication, owner-pointer map, and UUID->ID index."""
+
+    owners: dict[str, int] = {}
+    uuid_index: dict[str, object] = {}
+    for data_block in _all_data_blocks():
+        value = ensure_uuid(data_block)
+        if value in owners:
+            value = str(uuid4())
+            data_block[UUID_PROPERTY] = value
+            _VALID_UUID_STRINGS.add(value)
+        owners[value] = data_block.as_pointer()
+        uuid_index[value] = data_block
+    return owners, uuid_index
+
+
 def ensure_all_uuids() -> None:
     """Assign UUIDs and repair duplicates after loading or duplicating data."""
 

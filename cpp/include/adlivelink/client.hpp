@@ -377,6 +377,8 @@ struct ViewState {
     std::string source;
     bool orthographic = false;
     Mat4 matrix_world = identity_mat4();
+    Mat4 projection_matrix = identity_mat4();
+    bool has_projection_matrix = false;
     float fov_degrees = 45.0f;
     float lens_mm = 50.0f;
     float sensor_width_mm = 36.0f;
@@ -972,6 +974,8 @@ struct ParsedMessage {
     bool ok = false;
     Mat4 matrix_world = identity_mat4();
     bool has_matrix = false;
+    Mat4 projection_matrix = identity_mat4();
+    bool has_projection_matrix = false;
     Vec4 color{1.0f, 1.0f, 1.0f, 1.0f};
     bool has_color = false;
     std::vector<std::string> material_uuids;
@@ -1590,6 +1594,8 @@ inline void parse_json_object(const char*& p, const char* end, ParsedMessage& ms
         } else if (*p == '[') {
             if (key == "matrix_world") {
                 msg.has_matrix = read_json_mat4(p, end, msg.matrix_world);
+            } else if (key == "projection_matrix") {
+                msg.has_projection_matrix = read_json_mat4(p, end, msg.projection_matrix);
             } else if (key == "base_color" || key == "color") {
                 msg.has_color = read_json_vec4(p, end, msg.color);
             } else if (key == "material_uuids") {
@@ -2974,6 +2980,8 @@ private:
             scene_.view.source = detail::json_unescape(msg.source);
             scene_.view.orthographic = (msg.projection == "ORTHO");
             if (msg.has_matrix) scene_.view.matrix_world = msg.matrix_world;
+            scene_.view.has_projection_matrix = msg.has_projection_matrix;
+            if (msg.has_projection_matrix) scene_.view.projection_matrix = msg.projection_matrix;
             scene_.view.fov_degrees = static_cast<float>(msg.fov_degrees);
             scene_.view.lens_mm = static_cast<float>(msg.lens_mm);
             scene_.view.sensor_width_mm = static_cast<float>(msg.sensor_width_mm);

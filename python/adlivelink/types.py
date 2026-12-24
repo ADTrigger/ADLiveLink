@@ -225,6 +225,7 @@ class ViewState:
     source: str = ""
     orthographic: bool = False
     matrix_world: np.ndarray = field(default_factory=lambda: np.eye(4, dtype=np.float32))
+    projection_matrix: np.ndarray | None = None
     fov_degrees: float = 45.0
     lens_mm: float = 50.0
     sensor_width_mm: float = 36.0

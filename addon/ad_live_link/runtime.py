@@ -46,7 +46,7 @@ from .transport import (
     IncomingSharedMemoryCache,
     SharedMemoryRingBuffer,
 )
-from .uuid_registry import UUID_PROPERTY, build_uuid_owners, ensure_all_uuids, ensure_unique_uuid
+from .uuid_registry import UUID_PROPERTY, ensure_all_uuids_and_owners, ensure_unique_uuid
 from .view_state import apply_view_state_write
 from .writer import (
     apply_binary_blob_write,
@@ -68,6 +68,7 @@ from .writer import (
     clear_uuid_index,
     materialize_payload,
     rebuild_uuid_index,
+    set_uuid_index,
 )
 
 _WRITE_COMMAND_EVENTS = frozenset(
@@ -143,6 +144,7 @@ def _build_win32_ime_probe():
 _is_text_input_active = _build_win32_ime_probe()
 EDIT_MODE_MIN_FLUSH_INTERVAL = 0.008
 EDIT_MODE_MAX_FLUSH_INTERVAL = 0.25
+UNDO_DIFF_DEBOUNCE_SECONDS = 0.08
 
 
 class LiveLinkRuntime:
@@ -169,6 +171,8 @@ class LiveLinkRuntime:
         self._was_non_object_mode = False
         self._snapshot_pending = False
         self._pending_snapshot_topics: set[str] = set()
+        self._undo_diff_pending = False
+        self._undo_diff_due_at = 0.0
         self._history_transition = False
         self._structure_dirty = False
         self._last_scene_object_count = -1
@@ -214,9 +218,8 @@ class LiveLinkRuntime:
     def start(self):
         if self._registered:
             return
-        ensure_all_uuids()
-        self._uuid_owners = build_uuid_owners()
-        rebuild_uuid_index()
+        self._uuid_owners, uuid_index = ensure_all_uuids_and_owners()
+        set_uuid_index(uuid_index)
         shared_memory_name = f"ad-live-link-{uuid4().hex}"
         self.ring = SharedMemoryRingBuffer(shared_memory_total_size(), shared_memory_name)
         self.control = ControlChannel(CONTROL_HOST, CONTROL_PORT, self.ring)
@@ -377,7 +380,7 @@ class LiveLinkRuntime:
                             self._instances_sync.dirty_materials.add(material.as_pointer())
                 if want_meta:
                     self._scene_sync.dirty_world = True
-            elif want_instances and isinstance(data_block, bpy.types.NodeTree):
+            elif want_instances and isinstance(data_block, bpy.types.GeometryNodeTree):
                 self._instances_sync.dirty_modifiers_full = True
             if want_meta and isinstance(data_block, bpy.types.World):
                 self._scene_sync.dirty_world = True
@@ -619,6 +622,7 @@ class LiveLinkRuntime:
         *,
         include_instances: bool = True,
         include_geometry: bool = True,
+        check_mesh_hashes: bool = False,
     ):
         scene = scene or getattr(bpy.context, "scene", None)
         if scene is None or (not include_instances and not include_geometry):
@@ -655,14 +659,14 @@ class LiveLinkRuntime:
             matrix = tuple(float(value) for row in instance.matrix_world for value in row)
             material_uuids = object_material_uuids(original_obj)
             mat_tuple = tuple(material_uuids)
-            is_new_instance = render_uuid not in inst.known_instances.get(source_pointer, set())
+            is_new_instance = render_uuid not in inst.object_matrices
             mesh_binding_changed = inst.instance_meshes.get(render_uuid) != mesh_uuid
             materials_changed = inst.instance_materials.get(render_uuid) != mat_tuple
             mesh_unknown = mesh_uuid not in geom.mesh_topologies
             matrix_changed = matrix != inst.object_matrices.get(render_uuid)
 
-            if include_geometry and (full_snapshot or mesh_unknown or geometry_changed) and mesh_uuid not in sent_meshes:
-                ok, metadata, payload = geom.extract_for_instance(
+            if include_geometry and (full_snapshot or check_mesh_hashes or mesh_unknown or geometry_changed) and mesh_uuid not in sent_meshes:
+                status, metadata, payload = geom.extract_for_instance(
                     self.control,
                     original_obj,
                     evaluated_obj,
@@ -670,14 +674,16 @@ class LiveLinkRuntime:
                     in_sculpt_mode=in_sculpt_mode,
                     active_obj=active_obj,
                     depsgraph=depsgraph,
+                    check_unchanged=check_mesh_hashes and not full_snapshot and not mesh_unknown,
                 )
-                if not ok:
+                if status == "empty":
                     empty_meshes.add(mesh_uuid)
                     continue
-                self.control.publish(metadata)
-                if payload:
-                    self._stats["mesh_updates"] += 1
-                    self._stats["payload_bytes"] += len(payload)
+                if status == "ok":
+                    self.control.publish(metadata)
+                    if payload:
+                        self._stats["mesh_updates"] += 1
+                        self._stats["payload_bytes"] += len(payload)
                 sent_meshes.add(mesh_uuid)
 
             active_meshes.add(mesh_uuid)
@@ -704,7 +710,13 @@ class LiveLinkRuntime:
         inst.instance_materials = instance_materials
         inst.object_matrices = matrices
 
-    def publish_scene_snapshot(self, topics=None):
+    def publish_scene_snapshot(
+        self,
+        topics=None,
+        *,
+        full_snapshot: bool = True,
+        check_mesh_hashes: bool = False,
+    ):
         scene = getattr(bpy.context, "scene", None)
         requested = SCENE_TOPICS if topics is None else (frozenset(topics) & SCENE_TOPICS)
         if self._history_transition or scene is None:
@@ -723,42 +735,47 @@ class LiveLinkRuntime:
         want_geometry = TOPIC_RENDER_GEOMETRY in target_topics
         want_ui_context = TOPIC_UI_CONTEXT in target_topics
         if want_meta or want_instances or want_geometry:
-            ensure_all_uuids()
-            self._uuid_owners = build_uuid_owners()
+            self._uuid_owners, uuid_index = ensure_all_uuids_and_owners()
+            set_uuid_index(uuid_index)
         if want_viewport:
-            self._viewport_sync.publish_if_changed(self.control, force=True)
+            self._viewport_sync.publish_if_changed(self.control, force=full_snapshot)
         if want_meta:
-            self._scene_sync.sync_all(self.control, self._uuid_owners, scene, full_snapshot=True)
+            self._scene_sync.sync_all(self.control, self._uuid_owners, scene, full_snapshot=full_snapshot)
         if want_instances or want_geometry:
             depsgraph = bpy.context.evaluated_depsgraph_get()
             self._pending_source_updates.clear()
             if want_instances:
-                self._instances_sync.sync_images(self.control, self._uuid_owners, full_snapshot=True)
-                self._instances_sync.sync_materials(self.control, self._uuid_owners, full_snapshot=True)
+                self._instances_sync.sync_images(self.control, self._uuid_owners, full_snapshot=full_snapshot)
+                self._instances_sync.sync_materials(self.control, self._uuid_owners, full_snapshot=full_snapshot)
             self._sync_evaluated_instances(
                 depsgraph,
-                full_snapshot=True,
+                full_snapshot=full_snapshot,
                 scene=scene,
                 include_instances=want_instances,
                 include_geometry=want_geometry,
+                check_mesh_hashes=check_mesh_hashes,
             )
             if want_instances:
-                self._instances_sync.sync_lights(self.control, self._uuid_owners, depsgraph, scene, full_snapshot=True)
+                self._instances_sync.sync_lights(
+                    self.control, self._uuid_owners, depsgraph, scene, full_snapshot=full_snapshot
+                )
                 self._instances_sync.sync_armatures(
-                    self.control, self._uuid_owners, depsgraph, scene, full_snapshot=True
+                    self.control, self._uuid_owners, depsgraph, scene, full_snapshot=full_snapshot
                 )
                 self._instances_sync.sync_non_mesh_objects(
-                    self.control, self._uuid_owners, depsgraph, scene, full_snapshot=True
+                    self.control, self._uuid_owners, depsgraph, scene, full_snapshot=full_snapshot
                 )
-                self._instances_sync.sync_modifiers(self.control, self._uuid_owners, scene, full_snapshot=True)
+                self._instances_sync.sync_modifiers(
+                    self.control, self._uuid_owners, scene, full_snapshot=full_snapshot
+                )
                 self._instances_sync.clear_dirty()
-            self._rebuild_dependency_maps(scene=scene)
+            self._rebuild_dependency_maps(scene=scene, skip_uuid_index_rebuild=True)
             self._last_scene_object_count = len(scene.objects)
             self._last_scene_pointer = scene.as_pointer()
             self._was_non_object_mode = self._is_non_object_mode()
             self._structure_dirty = False
         if want_ui_context:
-            self._ui_context_sync.publish_if_changed(self.control, force=True)
+            self._ui_context_sync.publish_if_changed(self.control, force=full_snapshot)
         self._pending_snapshot_topics.difference_update(target_topics)
         self._snapshot_pending = bool(self._pending_snapshot_topics)
 
@@ -830,7 +847,7 @@ class LiveLinkRuntime:
             published = rest_pub or published
         return published
 
-    def _rebuild_dependency_maps(self, scene=None):
+    def _rebuild_dependency_maps(self, scene=None, *, skip_uuid_index_rebuild: bool = False):
         scene = scene or getattr(bpy.context, "scene", None)
         if scene is None:
             return
@@ -866,7 +883,8 @@ class LiveLinkRuntime:
         self._dependency_users = dependency_users
         self._object_uuids = object_uuids
         self._uuid_to_obj_ref = uuid_to_obj_ref
-        rebuild_uuid_index()
+        if not skip_uuid_index_rebuild:
+            rebuild_uuid_index()
 
     @staticmethod
     def _add_dependency_user(dependency, object_uuid, dependency_users, dependency_pointers):
@@ -1270,9 +1288,30 @@ class LiveLinkRuntime:
             )
             self._pending_snapshot_topics.clear()
             self._snapshot_pending = False
+            self._undo_diff_pending = False
             if pending_topics & active_topics:
-                self.publish_scene_snapshot(topics=pending_topics)
+                self.publish_scene_snapshot(topics=pending_topics, full_snapshot=True)
                 if TOPIC_VIEWPORT in pending_topics:
+                    self.publish_view_update()
+                now = perf_counter()
+                self._last_consistency_check = now
+                self._last_activity_time = now
+                self._last_edit_flush = now
+                return 0.016
+
+        if self._undo_diff_pending:
+            now = perf_counter()
+            if now < self._undo_diff_due_at:
+                return min(0.016, max(0.004, self._undo_diff_due_at - now))
+            self._undo_diff_pending = False
+            diff_topics = active_topics & SCENE_TOPICS
+            if diff_topics:
+                self.publish_scene_snapshot(
+                    topics=diff_topics,
+                    full_snapshot=False,
+                    check_mesh_hashes=True,
+                )
+                if TOPIC_VIEWPORT in diff_topics:
                     self.publish_view_update()
                 now = perf_counter()
                 self._last_consistency_check = now
@@ -1422,9 +1461,9 @@ def on_frame_change(scene, depsgraph):
 @persistent
 def on_load_post(_dummy):
     runtime._history_transition = False
-    ensure_all_uuids()
-    runtime._uuid_owners = build_uuid_owners()
-    rebuild_uuid_index()
+    runtime._undo_diff_pending = False
+    runtime._uuid_owners, uuid_index = ensure_all_uuids_and_owners()
+    set_uuid_index(uuid_index)
     runtime._pending_source_updates.clear()
     runtime._object_uuids.clear()
     runtime._uuid_to_obj_ref.clear()
@@ -1471,13 +1510,14 @@ def on_undo_redo_post(_dummy=None):
     runtime._uuid_to_obj_ref.clear()
     runtime._uuid_owners.clear()
     clear_uuid_index()
-    runtime._instances_sync.reset()
-    runtime._geometry_sync.reset()
-    runtime._scene_sync.reset()
+    # Keep UUID-keyed signatures and mesh payload hashes so unchanged assets aren't re-uploaded.
+    runtime._instances_sync.prepare_for_history_transition()
+    runtime._geometry_sync.prepare_for_history_transition()
+    runtime._last_scene_pointer = None
     active_scene_topics = runtime._active_topics() & SCENE_TOPICS
     if active_scene_topics:
-        runtime._pending_snapshot_topics.update(active_scene_topics)
-        runtime._snapshot_pending = True
+        runtime._undo_diff_pending = True
+        runtime._undo_diff_due_at = perf_counter() + UNDO_DIFF_DEBOUNCE_SECONDS
 
 
 runtime = LiveLinkRuntime()

@@ -85,6 +85,14 @@ def rebuild_uuid_index() -> int:
     return len(_UUID_INDEX)
 
 
+def set_uuid_index(index: dict[str, object]) -> int:
+    """Replace the uuid -> ID index with a prebuilt map from a single-pass scan."""
+
+    _UUID_INDEX.clear()
+    _UUID_INDEX.update(index)
+    return len(_UUID_INDEX)
+
+
 def clear_uuid_index() -> None:
     _UUID_INDEX.clear()
 
