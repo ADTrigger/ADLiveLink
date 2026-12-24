@@ -47,6 +47,8 @@ WRITE_SHARED_MEMORY_SIZE = 32 * 1024 * 1024
 # acknowledges the write, so a ring wrap can never corrupt a large write-back.
 LARGE_WRITE_THRESHOLD = 256 * 1024
 WRITE_BLOB_RETAIN_TIMEOUT = 10.0
+# Maximum single JSONL line / unterminated incoming buffer size (matches server limit).
+MAX_INCOMING_LINE_BYTES = 4 * 1024 * 1024
 
 TOPIC_APP_MESSAGE = "app_message"
 TOPIC_SCENE_META = "scene_meta"
@@ -1177,7 +1179,12 @@ class LiveLinkClient:
             return self._connected and self._scene.revision > 0
 
     def snapshot(self) -> SceneSnapshot:
-        """Return a shallow thread-safe snapshot of the current scene."""
+        """Return a shallow thread-safe snapshot of the current scene.
+
+        Top-level collection containers (dicts and modifier lists) are copied,
+        while individual data objects and numpy arrays are shared references
+        and should be treated as read-only by callers.
+        """
 
         with self._lock:
             s = self._scene
@@ -1185,14 +1192,18 @@ class LiveLinkClient:
                 meshes=dict(s.meshes),
                 instances=dict(s.instances),
                 materials=dict(s.materials),
+                images=dict(s.images),
                 lights=dict(s.lights),
+                armatures=dict(s.armatures),
                 scene_objects=dict(s.scene_objects),
                 modifiers={k: list(v) for k, v in s.modifiers.items()},
                 world=s.world,
                 view=s.view,
                 scene_info=s.scene_info,
+                ui_context=s.ui_context,
                 frame=s.frame,
                 protocol_version=s.protocol_version,
+                capabilities=s.capabilities,
                 revision=s.revision,
             )
 
@@ -2006,10 +2017,18 @@ class LiveLinkClient:
                     if not chunk:
                         break
                     buf += chunk
+                    if b"\n" not in buf:
+                        if len(buf) > MAX_INCOMING_LINE_BYTES:
+                            break
+                        continue
                     lines = buf.split(b"\n")
                     buf = lines.pop()
+                    oversized = len(buf) > MAX_INCOMING_LINE_BYTES
                     latest_rev = 0
                     for line in lines:
+                        if len(line) > MAX_INCOMING_LINE_BYTES:
+                            oversized = True
+                            break
                         if not line.strip():
                             continue
                         try:
@@ -2023,6 +2042,8 @@ class LiveLinkClient:
                             latest_rev = rev
                     if latest_rev:
                         self._notify(latest_rev)
+                    if oversized:
+                        break
             except OSError:
                 pass
             finally:

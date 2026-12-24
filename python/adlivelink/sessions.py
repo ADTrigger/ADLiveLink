@@ -49,14 +49,13 @@ def discover_sessions() -> list[SessionInfo]:
     for entry in SESSIONS_DIR.glob("*.json"):
         try:
             raw = json.loads(entry.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                continue
             pid = int(raw.get("pid", 0))
             port = int(raw.get("port", 0))
-        except (OSError, ValueError, TypeError):
-            continue
-        if pid <= 0 or port <= 0 or not _is_pid_alive(pid):
-            continue
-        sessions.append(
-            SessionInfo(
+            if pid <= 0 or port <= 0 or not _is_pid_alive(pid):
+                continue
+            session = SessionInfo(
                 pid=pid,
                 host=str(raw.get("host") or "127.0.0.1"),
                 port=port,
@@ -67,6 +66,8 @@ def discover_sessions() -> list[SessionInfo]:
                 started_at=float(raw.get("started_at") or 0.0),
                 updated_at=float(raw.get("updated_at") or 0.0),
             )
-        )
+        except (OSError, ValueError, TypeError):
+            continue
+        sessions.append(session)
     sessions.sort(key=lambda s: (s.started_at, s.pid))
     return sessions
