@@ -24,17 +24,18 @@ Each active Blender instance writes `<pid>.json`:
 ## 2. Control Events (Blender -> Client)
 | Event | Key Fields | Shared Memory Payload |
 |---|---|---|
-| `READY` | `protocol_version` (2), `control_host`, `control_port`, `shared_memory`, `shared_memory_size` (bytes; clients must map exactly this size), optional `capabilities` (e.g. `["app_message", "subscriptions"]`) | None |
+| `READY` | `protocol_version` (2), `control_host`, `control_port`, `shared_memory`, `shared_memory_size` (bytes; clients must map exactly this size), optional `capabilities` (e.g. `["app_message", "subscriptions", "extended_lights", "camera_dof", "instance_visibility", "native_shader_trees"]`) | None |
 | `SCENE_LOADED` | — | None (client should clear prior scene state) |
-| `VIEW_UPDATE` | `source`, `projection` (`PERSP`/`ORTHO`), `matrix_world` (`float[16]` row-major), optional `projection_matrix` (`float[16]` row-major OpenGL NDC), `fov_degrees`, `lens_mm`, `sensor_width_mm`, `ortho_scale`, `clip_start`, `clip_end` | None |
+| `VIEW_UPDATE` | `source`, `projection` (`PERSP`/`ORTHO`), `matrix_world` (`float[16]` row-major), optional `projection_matrix` (`float[16]` row-major OpenGL NDC), `fov_degrees`, `lens_mm`, `sensor_width_mm`, `sensor_height_mm`, `sensor_fit`, `shift_x`, `shift_y`, `ortho_scale`, `clip_start`, `clip_end`, optional `dof` (`{use_dof, focus_distance, aperture_fstop, aperture_blades, aperture_rotation, aperture_ratio}`) | None |
 | `MESH_UPDATE` | `mesh_uuid`, `mesh` (`vertex_count`, `index_count`, `triangle_count`, `loop_count`, `has_uv`, `per_corner_normals`, `*_bytes`), `shared_memory` (`offset`, `size`, `slot`) | 6-section contiguous binary layout (see below) |
 | `MESH_VERTICES_UPDATE` | `mesh_uuid`, `vertex_count`, `coordinates_bytes`, `shared_memory` (`offset`, `size`, `slot`) | `float32[V*3]` positions only |
 | `MESH_DELETE` | `mesh_uuid` | None |
-| `INSTANCE_UPDATE` | `object_uuid`, `source_uuid`, `mesh_uuid`, `is_instance`, `object_type`, `name`, `material_uuids`, `matrix_world` | None |
+| `INSTANCE_UPDATE` | `object_uuid`, `source_uuid`, `mesh_uuid`, `is_instance`, `object_type`, `name`, `material_uuids`, `collections`, `visibility_flags` (6-bit mask: CAM/DIFF/GLOSSY/TRANS/VOL/SHADOW), `is_shadow_catcher`, `is_holdout`, `visible_viewport`, `visible_render`, `matrix_world` | None |
 | `OBJECT_TRANSFORM` | `object_uuid`, `matrix_world` | None |
 | `OBJECT_MODIFIERS_UPDATE` | `object_uuid`, `object_name`, `modifiers` (`[{index, name, type, show_viewport, show_render, show_in_editmode, show_on_cage, is_active, properties, optional node_group_uuid/node_group_name/node_inputs}]`) | None |
 | `OBJECT_DELETE` | `object_uuid` | None |
-| `MATERIAL_UPDATE` | `material_uuid`, `name`, `base_color` (`float[4]`), `metallic`, `roughness`, `use_nodes`, `textures` (`[{node_name, image_uuid, image_name, colorspace, projection, extension}]`), `custom_properties` (`dict`) | None |
+| `MATERIAL_UPDATE` | `material_uuid`, `name`, `base_color` (`float[4]`), `metallic`, `roughness`, `use_nodes`, `surface_render_method`, `use_backface_culling`, `displacement_method`, `pass_index`, `textures` (`[{node_name, image_uuid, image_name, colorspace, projection, extension}]`), `custom_properties` (`dict`) | None |
+| `MATERIAL_TREE_UPDATE` | (opt-in topic `native_shader_trees`) `material_uuid`, `name`, `use_nodes`, `surface_render_method`, `use_backface_culling`, `displacement_method`, `nodes` (flattened DAG nodes), `links` (flattened DAG links) | None |
 | `MATERIAL_DELETE` | `material_uuid` | None |
 | `IMAGE_UPDATE` | `image_uuid`, `name`, `filepath`, `filepath_raw`, `source`, `file_format`, `width`, `height`, `channels`, `is_float`, `packed`, `colorspace`, `alpha_mode` | None (index metadata only; use `READ_IMAGE_PIXELS` for pixels) |
 | `IMAGE_DELETE` | `image_uuid` | None |
@@ -43,11 +44,11 @@ Each active Blender instance writes `<pid>.json`:
 | `UI_CONTEXT_UPDATE` | `mode`, `workspace`, `active_object_uuid`, `active_object_name`, `selected_object_uuids`, `active_material_index`, `active_material_uuid`, `active_modifier`, `active_shape_key`, `active_vertex_group`, `active_uv_layer`, `active_color_attribute`, `active_bone`, `selected_bones`, `properties_tabs`, `node_editor` (`{tree_type, tree_name, active_node, selected_nodes}` or `null`) | None |
 | `WRITE_ACK` | `command`, `ok` (`bool`), `uuid`, optional `request_id`, optional `error`, optional `result` (any JSON), optional `stdout` (sent only to requesting client) | None |
 | `WORLD_CLEARED` | none | The active scene no longer has a World; clients should drop their environment instead of keeping the previous one |
-| `LIGHT_UPDATE` | `object_uuid`, `data_uuid`, `name`, `light_type`, `color` (`float[3]`), `energy`, `matrix_world`, type-specific params | None |
+| `LIGHT_UPDATE` | `object_uuid`, `data_uuid`, `name`, `light_type`, `color` (`float[3]`), `energy`, `exposure`, `normalize`, `use_shadow`, `use_custom_distance`, `cutoff_distance`, `diffuse_factor`, `specular_factor`, `transmission_factor`, `volume_factor`, `visible_viewport`, `visible_render`, `matrix_world`, type-specific params (`shadow_soft_size`, `use_soft_falloff`, `angle`, `spot_size`, `spot_blend`, `shape`, `size`, `size_y`, `spread`, `is_portal`), optional light linking (`light_link_mode`, `light_link_uuids`, `shadow_link_mode`, `shadow_link_uuids`) | None |
 | `LIGHT_DELETE` | `object_uuid` | None |
-| `WORLD_UPDATE` | `world_uuid`, `name`, `color` (`float[3]`), `strength`, `environment_texture` | None |
-| `SCENE_UPDATE` | `scene_uuid`, `name`, `fps`, `fps_base`, `effective_fps`, `frame_current`, `frame_subframe`, `frame_start`, `frame_end`, `frame_step`, `frame_count`, `duration_seconds`, `use_preview_range`, `frame_preview_start`, `frame_preview_end`, `resolution_x`, `resolution_y`, `resolution_percentage`, `pixel_aspect_x`, `pixel_aspect_y`, `render_engine`, `active_camera_uuid`, `unit_system`, `unit_scale_length`, `view_transform`, `look`, `exposure`, `gamma`, `custom_properties` (`dict`) | None |
-| `SCENE_OBJECT_UPDATE` | `object_uuid`, `object_type`, `name`, `data_uuid`, `matrix_world`, optional `camera` | None |
+| `WORLD_UPDATE` | `world_uuid`, `name`, `color` (`float[3]`), `strength`, `environment_texture`, `environment_image_uuid`, `environment_projection`, `environment_rotation` (`float[3]`), `environment_scale` (`float[3]`), optional `camera_bg_color` (`float[3]`), `camera_bg_strength` | None |
+| `SCENE_UPDATE` | `scene_uuid`, `name`, `fps`, `fps_base`, `effective_fps`, `frame_current`, `frame_subframe`, `frame_start`, `frame_end`, `frame_step`, `frame_count`, `duration_seconds`, `use_preview_range`, `frame_preview_start`, `frame_preview_end`, `resolution_x`, `resolution_y`, `resolution_percentage`, `pixel_aspect_x`, `pixel_aspect_y`, `render_engine`, `active_camera_uuid`, `unit_system`, `unit_scale_length`, `view_transform`, `look`, `exposure`, `gamma`, `use_motion_blur`, `motion_blur_shutter`, `motion_blur_position`, `custom_properties` (`dict`) | None |
+| `SCENE_OBJECT_UPDATE` | `object_uuid`, `object_type`, `name`, `data_uuid`, `matrix_world`, optional `camera` (includes `sensor_height_mm`, `sensor_fit`, `shift_x`, `shift_y`, `dof`) | None |
 | `FRAME_CHANGE` | `frame`, optional `frame_subframe` | None |
 | `APP_MESSAGE` | `channel` (`string`, recommended `<app>.<topic>`), `payload` (any JSON, omitted when carried in `shared_memory`) | Optional UTF-8 JSON bytes when payload ≥ 256 KiB |
 
@@ -60,7 +61,8 @@ Each active Blender instance writes `<pid>.json`:
     - `render_geometry`: `MESH_UPDATE`, `MESH_VERTICES_UPDATE`, `MESH_DELETE` (triggers evaluated mesh extraction and shared-memory mailbox writes).
     - `viewport`: `VIEW_UPDATE` (60Hz 3D viewport camera tracking).
     - `ui_context`: `UI_CONTEXT_UPDATE` (active/selected objects, mode, active modifier/material/shape key/vertex group/UV/color/bone, Properties tabs, active Node Editor tree & nodes).
-    - `all`: Shorthand expanding to all 6 topics above. Newly connected clients default to `all` for full backward compatibility.
+    - `native_shader_trees` (opt-in): `MATERIAL_TREE_UPDATE` (flattened Blender native `ShaderNodeTree` DAGs; not included in `all` by default so non-renderer clients incur zero overhead).
+    - `all`: Shorthand expanding to the 6 core topics above. Newly connected clients default to `all` for full backward compatibility.
   - Recommended immediately after `READY` and before `REQUEST_SNAPSHOT`.
   - When `request_id` is present, Blender replies with a directed `WRITE_ACK` (`command: "SET_SUBSCRIPTIONS"`, `ok: true`, `result: {"topics": [...]}`). Unknown topic names return `ok: false` with an explanatory `error`.
   - Blender lazily gates depsgraph extraction, `to_mesh()`, and viewport draw hooks by the union of all connected clients' active topics.

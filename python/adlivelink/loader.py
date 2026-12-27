@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import weakref
 
 import numpy as np
 
@@ -34,11 +35,17 @@ out_dir = Path(sys.argv[sys.argv.index("--") + 1])
 mesh_types = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 UUID_PROP = "_live_link_uuid"
 
+_uid_cache = {}
 def uid(block):
     val = block.get(UUID_PROP)
-    if not val:
-        val = str(uuid.uuid4())
-    return str(val)
+    if val:
+        return str(val)
+    ptr = block.as_pointer()
+    cached = _uid_cache.get(ptr)
+    if cached is None:
+        cached = str(uuid.uuid4())
+        _uid_cache[ptr] = cached
+    return cached
 
 def mat4(m):
     return [float(v) for row in m for v in row]
@@ -215,7 +222,7 @@ for inst in depsgraph.object_instances:
             co = np.empty(vc * 3, dtype=np.float32); em.vertices.foreach_get("co", co)
             no = np.empty(vc * 3, dtype=np.float32); em.vertices.foreach_get("normal", no)
             idx = np.empty(ic, dtype=np.uint32); em.loop_triangles.foreach_get("vertices", idx)
-            mi = np.empty(tc, dtype=np.int32); em.loop_triangles.foreach_get("material_index", mi)
+            mi = np.empty(tc, dtype=np.uint32); em.loop_triangles.foreach_get("material_index", mi)
             parts = [co.tobytes(), no.tobytes(), idx.tobytes(), mi.tobytes()]
             uv_b = tl_b = 0
             if has_uv:
@@ -388,40 +395,9 @@ def _find_blender(blender_exe: str | os.PathLike[str] | None) -> str:
     )
 
 
-class _SceneBinOwner:
-    """Owns the scene.bin memmap and removes its temp directory once all views are gone.
-
-    Attached to the root ``np.memmap`` object; every ndarray view keeps the root alive
-    through its ``.base`` chain, so the mapping and its temp files live as long as any
-    array handed out by ``load_blend`` is still referenced.
-    """
-
-    __slots__ = ("_mmap", "_directory")
-
-    def __init__(self, mmap_obj, directory: Path) -> None:
-        self._mmap = mmap_obj
-        self._directory = directory
-
-    def close(self) -> None:
-        mmap_obj = self._mmap
-        if mmap_obj is not None:
-            self._mmap = None
-            try:
-                mmap_obj.close()
-            except (BufferError, ValueError):
-                # Exported ndarray views still pin the buffer; the mapping is released
-                # when they are collected and __del__ runs again.
-                pass
-        directory = self._directory
-        if directory is not None:
-            self._directory = None
-            shutil.rmtree(directory, ignore_errors=True)
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
+def _cleanup_temp_dir(directory: Path) -> None:
+    """Remove the offline extraction temp directory after the root memmap is finalized."""
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 def _memmap_view(raw: np.memmap, offset: int, dtype, shape: tuple[int, ...]) -> np.ndarray:
@@ -475,7 +451,11 @@ def load_blend(
         # directory when the last array view is dropped.
         if bin_path.stat().st_size:
             scene_bin = np.memmap(bin_path, dtype=np.uint8, mode="c")
-            scene_bin._owner = _SceneBinOwner(scene_bin._mmap, tmp_dir)
+            # Every ndarray view keeps ``scene_bin`` alive through its ``.base`` chain.
+            # ``weakref.finalize`` runs only after ``scene_bin`` finishes ``ndarray_dealloc``
+            # and closes its underlying mmap handle, so ``scene.bin`` can be removed cleanly
+            # on Windows without hitting ``BufferError`` or file-in-use locks.
+            weakref.finalize(scene_bin, _cleanup_temp_dir, tmp_dir)
         else:
             # np.memmap refuses a zero-length file; an empty scene has no mesh payload.
             scene_bin = np.empty(0, dtype=np.uint8)

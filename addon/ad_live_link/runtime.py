@@ -19,13 +19,17 @@ from .extractor import (
     collect_instance_transform_update,
     collect_light_update,
     collect_material_update,
+    collect_object_instance_binding,
     collect_object_modifiers_update,
+    collect_render_visible_collection_pointers,
     collect_scene_update,
     collect_world_update,
     instance_uuid,
     mesh_asset_uuid,
     object_collection_names,
     object_material_uuids,
+    object_outliner_visibility,
+    object_visibility_signature,
 )
 from .preferences import allow_exec_python, shared_memory_total_size
 from .session_registry import remove_session, write_session
@@ -37,6 +41,7 @@ from .sync_viewport import ViewportSyncer
 from .transport import (
     ALL_TOPICS,
     SCENE_TOPICS,
+    TOPIC_NATIVE_SHADER_TREES,
     TOPIC_RENDER_GEOMETRY,
     TOPIC_RENDER_INSTANCES,
     TOPIC_SCENE_META,
@@ -119,6 +124,14 @@ def _build_win32_ime_probe():
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         imm32 = ctypes.WinDLL("imm32", use_last_error=True)
+        user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GuiThreadInfo)]
+        user32.GetGUIThreadInfo.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        imm32.ImmGetContext.argtypes = [wintypes.HWND]
+        imm32.ImmGetContext.restype = wintypes.HANDLE
+        imm32.ImmReleaseContext.argtypes = [wintypes.HWND, wintypes.HANDLE]
+        imm32.ImmReleaseContext.restype = wintypes.BOOL
     except OSError:
         return lambda: False
 
@@ -182,6 +195,8 @@ class LiveLinkRuntime:
         self._last_edit_extract_s = 0.0
         self._pending_source_updates = {}
         self._last_consistency_check = 0.0
+        self._last_visibility_poll = 0.0
+        self._last_visibility_fingerprint = None
         self._stats = {
             "depsgraph": 0,
             "marked_coalesced": 0,
@@ -256,6 +271,10 @@ class LiveLinkRuntime:
                     "ui_context",
                     "armatures",
                     "images",
+                    "extended_lights",
+                    "camera_dof",
+                    "instance_visibility",
+                    "native_shader_trees",
                 ],
             }
         )
@@ -366,6 +385,8 @@ class LiveLinkRuntime:
             if want_meta and isinstance(data_block, bpy.types.Scene):
                 self._scene_sync.dirty_scene_info = True
             if (want_instances or want_geometry) and isinstance(data_block, (bpy.types.Scene, bpy.types.Collection)):
+                if want_instances:
+                    self._instances_sync.dirty_lights_full = True
                 if not in_non_object_mode:
                     self._structure_dirty = True
             if want_instances and isinstance(data_block, bpy.types.Material):
@@ -400,7 +421,11 @@ class LiveLinkRuntime:
                         for object_uuid in self._mesh_users.get(mesh_ptr, ()):
                             self._record_pending_source(object_uuid, geometry=True)
             if isinstance(data_block, bpy.types.Object):
-                if want_instances and getattr(data_block, "modifiers", None):
+                if (
+                    want_instances
+                    and getattr(data_block, "modifiers", None)
+                    and (update.is_updated_geometry or not update.is_updated_transform)
+                ):
                     self._instances_sync.dirty_modifiers.add(data_block_ptr)
                 if data_block.type == "LIGHT":
                     if want_instances:
@@ -428,6 +453,9 @@ class LiveLinkRuntime:
                                         self._structure_dirty = True
                             elif want_instances and update.is_updated_transform:
                                 self._record_pending_source(object_uuid, transform=True)
+                            elif want_instances and not update.is_updated_shading:
+                                # Outliner hide/show or ray-visibility flags changed without geometry/transform flag
+                                self._structure_dirty = True
                             if want_instances and update.is_updated_shading:
                                 for slot in getattr(data_block, "material_slots", ()):
                                     material = getattr(slot, "material", None)
@@ -531,22 +559,20 @@ class LiveLinkRuntime:
                             self._stats["payload_bytes"] += len(payload)
                         sent_meshes.add(mesh_uuid)
                     if want_instances and (inst.instance_meshes.get(object_uuid) != mesh_uuid or materials_changed):
+                        view_layer = getattr(depsgraph, "view_layer", None) or getattr(bpy.context, "view_layer", None)
                         inst.instance_meshes[object_uuid] = mesh_uuid
                         inst.instance_materials[object_uuid] = mat_tuple
+                        inst.instance_visibility[object_uuid] = object_visibility_signature(obj, view_layer=view_layer)
                         inst.object_matrices[object_uuid] = matrix
                         self.control.publish(
-                            {
-                                "event": "INSTANCE_UPDATE",
-                                "object_uuid": object_uuid,
-                                "source_uuid": object_uuid,
-                                "mesh_uuid": mesh_uuid,
-                                "is_instance": False,
-                                "object_type": obj.type,
-                                "name": obj.name,
-                                "material_uuids": material_uuids,
-                                "collections": object_collection_names(obj),
-                                "matrix_world": list(matrix),
-                            }
+                            collect_object_instance_binding(
+                                obj,
+                                matrix,
+                                mesh_uuid,
+                                material_uuids,
+                                object_uuid=object_uuid,
+                                view_layer=view_layer,
+                            )
                         )
                     elif want_instances and matrix != inst.object_matrices.get(object_uuid):
                         inst.object_matrices[object_uuid] = matrix
@@ -559,23 +585,21 @@ class LiveLinkRuntime:
                         )
                     published = True
                 elif want_instances and materials_changed and obj.type in MESH_CONVERTIBLE_TYPES:
+                    view_layer = getattr(depsgraph, "view_layer", None) or getattr(bpy.context, "view_layer", None)
                     mesh_uuid = inst.instance_meshes.get(object_uuid) or mesh_asset_uuid(obj)
                     inst.instance_meshes[object_uuid] = mesh_uuid
                     inst.instance_materials[object_uuid] = mat_tuple
+                    inst.instance_visibility[object_uuid] = object_visibility_signature(obj, view_layer=view_layer)
                     inst.object_matrices[object_uuid] = matrix
                     self.control.publish(
-                        {
-                            "event": "INSTANCE_UPDATE",
-                            "object_uuid": object_uuid,
-                            "source_uuid": object_uuid,
-                            "mesh_uuid": mesh_uuid,
-                            "is_instance": False,
-                            "object_type": obj.type,
-                            "name": obj.name,
-                            "material_uuids": material_uuids,
-                            "collections": object_collection_names(obj),
-                            "matrix_world": list(matrix),
-                        }
+                        collect_object_instance_binding(
+                            obj,
+                            matrix,
+                            mesh_uuid,
+                            material_uuids,
+                            object_uuid=object_uuid,
+                            view_layer=view_layer,
+                        )
                     )
                     published = True
                 elif want_instances and matrix != inst.object_matrices.get(object_uuid):
@@ -632,6 +656,7 @@ class LiveLinkRuntime:
         current_instances = {}
         instance_meshes = {}
         instance_materials = {}
+        instance_visibility = {}
         matrices = {}
         sent_meshes = set()
         active_meshes = set()
@@ -640,6 +665,8 @@ class LiveLinkRuntime:
         active_obj = getattr(bpy.context, "active_object", None) if in_sculpt_mode else None
         inst = self._instances_sync
         geom = self._geometry_sync
+        view_layer = getattr(depsgraph, "view_layer", None) or getattr(bpy.context, "view_layer", None)
+        render_vis_cols = collect_render_visible_collection_pointers(view_layer)
 
         for instance in depsgraph.object_instances:
             if instance.object is None:
@@ -659,9 +686,13 @@ class LiveLinkRuntime:
             matrix = tuple(float(value) for row in instance.matrix_world for value in row)
             material_uuids = object_material_uuids(original_obj)
             mat_tuple = tuple(material_uuids)
+            vis_sig = object_visibility_signature(
+                original_obj, view_layer=view_layer, render_visible_collections=render_vis_cols
+            )
             is_new_instance = render_uuid not in inst.object_matrices
             mesh_binding_changed = inst.instance_meshes.get(render_uuid) != mesh_uuid
             materials_changed = inst.instance_materials.get(render_uuid) != mat_tuple
+            visibility_changed = inst.instance_visibility.get(render_uuid) != vis_sig
             mesh_unknown = mesh_uuid not in geom.mesh_topologies
             matrix_changed = matrix != inst.object_matrices.get(render_uuid)
 
@@ -690,25 +721,119 @@ class LiveLinkRuntime:
             current_instances.setdefault(source_pointer, set()).add(render_uuid)
             instance_meshes[render_uuid] = mesh_uuid
             instance_materials[render_uuid] = mat_tuple
+            instance_visibility[render_uuid] = vis_sig
             matrices[render_uuid] = matrix
 
             if include_instances:
-                if full_snapshot or is_new_instance or mesh_binding_changed or materials_changed:
-                    self.control.publish(collect_instance_binding(instance, mesh_uuid, material_uuids))
+                if full_snapshot or is_new_instance or mesh_binding_changed or materials_changed or visibility_changed:
+                    self.control.publish(
+                        collect_instance_binding(
+                            instance,
+                            mesh_uuid,
+                            material_uuids,
+                            view_layer=view_layer,
+                            render_visible_collections=render_vis_cols,
+                        )
+                    )
                 elif matrix_changed or transform_changed:
                     self.control.publish(collect_instance_transform_update(instance))
+
+        # Second pass: keep viewport-hidden but render-visible mesh objects synced for F12 / offline renders
+        if scene is not None:
+            for obj in scene.objects:
+                source_pointer = obj.as_pointer()
+                if source_pointer in current_instances:
+                    continue
+                if obj.type not in MESH_CONVERTIBLE_TYPES or obj.data is None:
+                    continue
+                vis_vp, vis_rd = object_outliner_visibility(
+                    obj, view_layer=view_layer, render_visible_collections=render_vis_cols
+                )
+                if not vis_rd:
+                    continue
+                render_uuid = ensure_unique_uuid(obj, self._uuid_owners)
+                ensure_unique_uuid(obj.data, self._uuid_owners)
+                mesh_uuid = mesh_asset_uuid(obj)
+                if mesh_uuid in empty_meshes:
+                    continue
+                evaluated_obj = obj.evaluated_get(depsgraph) if depsgraph is not None else obj
+                source_change = changed_sources.get(source_pointer)
+                geometry_changed = bool(source_change and source_change[1])
+                transform_changed = bool(source_change and source_change[2])
+                matrix = inst.matrix_signature(evaluated_obj)
+                material_uuids = object_material_uuids(obj)
+                mat_tuple = tuple(material_uuids)
+                vis_sig = object_visibility_signature(
+                    obj, view_layer=view_layer, render_visible_collections=render_vis_cols
+                )
+                is_new_instance = render_uuid not in inst.object_matrices
+                mesh_binding_changed = inst.instance_meshes.get(render_uuid) != mesh_uuid
+                materials_changed = inst.instance_materials.get(render_uuid) != mat_tuple
+                visibility_changed = inst.instance_visibility.get(render_uuid) != vis_sig
+                mesh_unknown = mesh_uuid not in geom.mesh_topologies
+                matrix_changed = matrix != inst.object_matrices.get(render_uuid)
+
+                if include_geometry and (full_snapshot or check_mesh_hashes or mesh_unknown or geometry_changed) and mesh_uuid not in sent_meshes:
+                    status, metadata, payload = geom.extract_for_instance(
+                        self.control,
+                        obj,
+                        evaluated_obj,
+                        mesh_uuid,
+                        in_sculpt_mode=False,
+                        active_obj=None,
+                        depsgraph=depsgraph,
+                        check_unchanged=check_mesh_hashes and not full_snapshot and not mesh_unknown,
+                    )
+                    if status == "empty":
+                        empty_meshes.add(mesh_uuid)
+                        continue
+                    if status == "ok":
+                        self.control.publish(metadata)
+                        if payload:
+                            self._stats["mesh_updates"] += 1
+                            self._stats["payload_bytes"] += len(payload)
+                    sent_meshes.add(mesh_uuid)
+
+                active_meshes.add(mesh_uuid)
+                current_instances.setdefault(source_pointer, set()).add(render_uuid)
+                instance_meshes[render_uuid] = mesh_uuid
+                instance_materials[render_uuid] = mat_tuple
+                instance_visibility[render_uuid] = vis_sig
+                matrices[render_uuid] = matrix
+
+                if include_instances:
+                    if full_snapshot or is_new_instance or mesh_binding_changed or materials_changed or visibility_changed:
+                        self.control.publish(
+                            collect_object_instance_binding(
+                                obj,
+                                matrix,
+                                mesh_uuid,
+                                material_uuids,
+                                object_uuid=render_uuid,
+                                view_layer=view_layer,
+                                render_visible_collections=render_vis_cols,
+                            )
+                        )
+                    elif matrix_changed or transform_changed:
+                        self.control.publish(
+                            {
+                                "event": "OBJECT_TRANSFORM",
+                                "object_uuid": render_uuid,
+                                "matrix_world": list(matrix),
+                            }
+                        )
 
         if include_instances:
             for object_uuid in set(inst.object_matrices) - set(matrices):
                 self.control.publish({"event": "OBJECT_DELETE", "object_uuid": object_uuid})
+            inst.known_instances = current_instances
+            inst.instance_meshes = instance_meshes
+            inst.instance_materials = instance_materials
+            inst.instance_visibility = instance_visibility
+            inst.object_matrices = matrices
 
         if include_geometry:
             geom.prune_stale_meshes(self.control, active_meshes)
-
-        inst.known_instances = current_instances
-        inst.instance_meshes = instance_meshes
-        inst.instance_materials = instance_materials
-        inst.object_matrices = matrices
 
     def publish_scene_snapshot(
         self,
@@ -734,19 +859,25 @@ class LiveLinkRuntime:
         want_instances = TOPIC_RENDER_INSTANCES in target_topics
         want_geometry = TOPIC_RENDER_GEOMETRY in target_topics
         want_ui_context = TOPIC_UI_CONTEXT in target_topics
-        if want_meta or want_instances or want_geometry:
+        want_shader_trees = TOPIC_NATIVE_SHADER_TREES in target_topics
+        if want_meta or want_instances or want_geometry or want_shader_trees:
             self._uuid_owners, uuid_index = ensure_all_uuids_and_owners()
             set_uuid_index(uuid_index)
         if want_viewport:
             self._viewport_sync.publish_if_changed(self.control, force=full_snapshot)
         if want_meta:
             self._scene_sync.sync_all(self.control, self._uuid_owners, scene, full_snapshot=full_snapshot)
+        if want_shader_trees and not (want_instances or want_geometry):
+            self._instances_sync.sync_material_trees(self.control, self._uuid_owners, full_snapshot=full_snapshot)
         if want_instances or want_geometry:
             depsgraph = bpy.context.evaluated_depsgraph_get()
-            self._pending_source_updates.clear()
+            if want_instances and want_geometry:
+                self._pending_source_updates.clear()
             if want_instances:
                 self._instances_sync.sync_images(self.control, self._uuid_owners, full_snapshot=full_snapshot)
                 self._instances_sync.sync_materials(self.control, self._uuid_owners, full_snapshot=full_snapshot)
+            if want_shader_trees:
+                self._instances_sync.sync_material_trees(self.control, self._uuid_owners, full_snapshot=full_snapshot)
             self._sync_evaluated_instances(
                 depsgraph,
                 full_snapshot=full_snapshot,
@@ -787,16 +918,21 @@ class LiveLinkRuntime:
         want_meta = TOPIC_SCENE_META in active
         want_instances = TOPIC_RENDER_INSTANCES in active
         want_geometry = TOPIC_RENDER_GEOMETRY in active
-        if not (want_meta or want_instances or want_geometry):
+        want_shader_trees = TOPIC_NATIVE_SHADER_TREES in active
+        if not (want_meta or want_instances or want_geometry or want_shader_trees):
             self._structure_dirty = False
             return
         if want_meta:
             self._scene_sync.sync_all(self.control, self._uuid_owners, scene, full_snapshot=False)
+        if want_shader_trees and not (want_instances or want_geometry):
+            self._instances_sync.sync_material_trees(self.control, self._uuid_owners, full_snapshot=False)
         if want_instances or want_geometry:
             depsgraph = bpy.context.evaluated_depsgraph_get()
             if want_instances:
                 self._instances_sync.sync_images(self.control, self._uuid_owners, full_snapshot=False)
                 self._instances_sync.sync_materials(self.control, self._uuid_owners, full_snapshot=False)
+            if want_shader_trees:
+                self._instances_sync.sync_material_trees(self.control, self._uuid_owners, full_snapshot=False)
             self._sync_evaluated_instances(
                 depsgraph,
                 scene=scene,
@@ -818,6 +954,62 @@ class LiveLinkRuntime:
             self._last_scene_pointer = scene.as_pointer()
         self._structure_dirty = False
 
+    @staticmethod
+    def _visibility_fingerprint(scene, view_layer) -> tuple:
+        col_entries = []
+        root = getattr(view_layer, "layer_collection", None) if view_layer is not None else None
+        if root is not None:
+            stack = [root]
+            while stack:
+                lc = stack.pop()
+                col = getattr(lc, "collection", None)
+                if col is not None:
+                    col_entries.append(
+                        (
+                            col.as_pointer(),
+                            bool(getattr(lc, "exclude", False)),
+                            bool(getattr(lc, "hide_viewport", False)),
+                            bool(getattr(col, "hide_viewport", False)),
+                            bool(getattr(col, "hide_render", False)),
+                        )
+                    )
+                children = getattr(lc, "children", None)
+                if children:
+                    stack.extend(children)
+        obj_entries = []
+        for obj in scene.objects:
+            if obj.type != "LIGHT" and obj.type not in MESH_CONVERTIBLE_TYPES:
+                continue
+            try:
+                hide_eye = bool(obj.hide_get(view_layer=view_layer)) if view_layer is not None else bool(obj.hide_get())
+            except Exception:
+                hide_eye = False
+            obj_entries.append(
+                (
+                    obj.as_pointer(),
+                    hide_eye,
+                    bool(getattr(obj, "hide_viewport", False)),
+                    bool(getattr(obj, "hide_render", False)),
+                )
+            )
+        return (tuple(col_entries), tuple(obj_entries))
+
+    def _poll_outliner_visibility(self, scene, now: float) -> bool:
+        if now - self._last_visibility_poll < 0.2:
+            return False
+        self._last_visibility_poll = now
+        view_layer = getattr(bpy.context, "view_layer", None)
+        fp = self._visibility_fingerprint(scene, view_layer)
+        if self._last_visibility_fingerprint is None:
+            self._last_visibility_fingerprint = fp
+            return False
+        if fp != self._last_visibility_fingerprint:
+            self._last_visibility_fingerprint = fp
+            self._instances_sync.dirty_lights_full = True
+            self._structure_dirty = True
+            return True
+        return False
+
     def _flush_auxiliary_updates(self, scene) -> bool:
         active = self._active_topics()
         want_meta = TOPIC_SCENE_META in active
@@ -826,8 +1018,9 @@ class LiveLinkRuntime:
             return False
         if want_instances:
             self._instances_sync.detect_collection_size_changes(scene, self._last_scene_object_count)
+        want_shader_trees = TOPIC_NATIVE_SHADER_TREES in active
         has_meta_dirty = want_meta and self._scene_sync.has_dirty()
-        has_inst_dirty = want_instances and self._instances_sync.has_dirty()
+        has_inst_dirty = (want_instances or want_shader_trees) and self._instances_sync.has_dirty()
         if not (has_meta_dirty or has_inst_dirty):
             return False
         published = False
@@ -835,8 +1028,13 @@ class LiveLinkRuntime:
         if want_meta and self._scene_sync.dirty_scene_info:
             self._scene_sync.dirty_scene_info = False
             published = self._scene_sync.sync_scene_info(self.control, self._uuid_owners, scene) or published
-        if want_instances:
-            published = self._instances_sync.flush_materials(self.control, self._uuid_owners) or published
+        if want_instances or want_shader_trees:
+            published = (
+                self._instances_sync.flush_materials(
+                    self.control, self._uuid_owners, include_trees=want_shader_trees
+                )
+                or published
+            )
         if want_meta and self._scene_sync.dirty_world:
             self._scene_sync.dirty_world = False
             published = self._scene_sync.sync_world(self.control, self._uuid_owners, scene) or published
@@ -985,184 +1183,226 @@ class LiveLinkRuntime:
         start_time = perf_counter()
         budget_seconds = 0.016
         for idx, (client, command) in enumerate(batch):
-            event = command.get("event")
-            echo = bool(command.get("echo", False))
-            if event == "WRITE_MATERIAL_DATA":
-                ok, error, material, mat_uuid = apply_material_write(command, self._uuid_owners)
-                if ok and material is not None:
-                    did_write = True
-                    if not echo:
-                        payload = collect_material_update(material)
-                        inst.known_materials[mat_uuid] = inst.material_signature(payload)
-                self._send_write_ack(client, command, ok, error, mat_uuid)
-            elif event == "WRITE_MESH_VERTICES":
-                ok, error, mesh, mesh_uuid = apply_mesh_vertices_write(
-                    command, self._incoming_shm, client_key=client
+            try:
+                did_write = self._execute_single_write_command(client, command, scene, inst) or did_write
+            except Exception as exc:
+                import traceback
+
+                traceback.print_exc()
+                self._send_write_ack(
+                    client,
+                    command if isinstance(command, dict) else {},
+                    False,
+                    f"{type(exc).__name__}: {exc}",
+                    "",
                 )
-                if ok and mesh is not None:
-                    did_write = True
-                    if not echo:
-                        self._geometry_sync.suppress_echo(mesh.as_pointer())
-                self._send_write_ack(client, command, ok, error, mesh_uuid)
-            elif event == "WRITE_MESH_DATA":
-                ok, error, mesh, mesh_uuid = apply_mesh_data_write(
-                    command, self._incoming_shm, self._uuid_owners, scene, client_key=client
-                )
-                if ok and mesh is not None:
-                    did_write = True
-                    self._geometry_sync.mesh_topologies[mesh_uuid] = (
-                        len(mesh.vertices),
-                        len(mesh.loops),
-                        len(mesh.polygons),
-                    )
-                    if not echo:
-                        self._geometry_sync.suppress_echo(mesh.as_pointer())
-                    if command.get("create_object", False):
-                        self._structure_dirty = True
-                self._send_write_ack(client, command, ok, error, mesh_uuid)
-            elif event == "WRITE_OBJECT_TRANSFORM":
-                ok, error, obj, obj_uuid = apply_object_transform_write(command)
-                if ok and obj is not None:
-                    did_write = True
-                    if not echo:
-                        mat_sig = inst.matrix_signature(obj)
-                        if obj_uuid in inst.object_matrices:
-                            inst.object_matrices[obj_uuid] = mat_sig
-                        if obj_uuid in inst.scene_object_matrices:
-                            inst.scene_object_matrices[obj_uuid] = mat_sig
-                        if "material_uuids" in command and obj_uuid in inst.instance_materials:
-                            inst.instance_materials[obj_uuid] = tuple(object_material_uuids(obj))
-                self._send_write_ack(client, command, ok, error, obj_uuid)
-            elif event == "WRITE_MODIFIER":
-                ok, error, obj, obj_uuid, result = apply_modifier_write(command, self._uuid_owners, scene)
-                if ok and obj is not None:
-                    did_write = True
-                    if not echo:
-                        payload = collect_object_modifiers_update(obj)
-                        if payload.get("modifiers"):
-                            inst.known_modifiers[obj_uuid] = inst.modifiers_signature(payload)
-                            inst.modifier_quick[obj.as_pointer()] = inst.modifier_quick_signature(obj)
-                        else:
-                            inst.known_modifiers.pop(obj_uuid, None)
-                            inst.modifier_quick.pop(obj.as_pointer(), None)
-                    else:
-                        inst.dirty_modifiers.add(obj.as_pointer())
-                    self._structure_dirty = True
-                    if obj_uuid in inst.object_matrices:
-                        self._record_pending_source(obj_uuid, geometry=True)
-                self._send_write_ack(client, command, ok, error, obj_uuid, result=result)
-            elif event == "WRITE_LIGHT_DATA":
-                ok, error, obj, obj_uuid = apply_light_write(command, self._uuid_owners, scene)
-                if ok and obj is not None:
-                    did_write = True
-                    if not echo:
-                        payload = collect_light_update(obj)
-                        inst.known_lights[obj_uuid] = inst.light_signature(payload)
-                self._send_write_ack(client, command, ok, error, obj_uuid)
-            elif event == "WRITE_WORLD_DATA":
-                ok, error, world, world_uuid = apply_world_write(command, scene)
-                if ok and world is not None:
-                    did_write = True
-                    if not echo:
-                        payload = collect_world_update(world)
-                        self._scene_sync.last_world_signature = self._scene_sync.world_signature(payload)
-                self._send_write_ack(client, command, ok, error, world_uuid)
-            elif event == "WRITE_CAMERA_DATA":
-                ok, error, obj, obj_uuid = apply_camera_write(command, self._uuid_owners, scene)
-                if ok and obj is not None:
-                    did_write = True
-                    if command.get("set_active", False):
-                        self._scene_sync.dirty_scene_info = True
-                    if not echo:
-                        inst.record_scene_object(obj, obj_uuid)
-                self._send_write_ack(client, command, ok, error, obj_uuid)
-            elif event == "WRITE_VIEW_STATE":
-                ok, error, obj, obj_uuid = apply_view_state_write(command, scene)
-                if ok:
-                    did_write = True
-                    # The viewport/camera just moved because of us; drop the cached view
-                    # signature so the next publish_view_update recomputes consistently.
-                    self._viewport_sync.invalidate()
-                    if obj is not None:
-                        inst.record_scene_object(obj, obj_uuid)
-                self._send_write_ack(client, command, ok, error, obj_uuid)
-            elif event == "WRITE_FRAME":
-                ok, error, frame = apply_frame_write(command, scene)
-                if ok:
-                    did_write = True
-                    if self._structure_dirty:
-                        self.publish_scene_structure_changes()
-                    self.flush_dirty_objects()
-                    self._flush_auxiliary_updates(scene)
-                    self.publish_view_update()
-                self._send_write_ack(client, command, ok, error, str(frame))
-            elif event == "WRITE_CUSTOM_PROPERTIES":
-                ok, error, target, target_uuid = apply_custom_properties_write(command, scene)
-                if ok and target is not None:
-                    did_write = True
-                    if not echo and isinstance(target, bpy.types.Material):
-                        payload = collect_material_update(target)
-                        inst.known_materials[payload["material_uuid"]] = inst.material_signature(payload)
-                    elif isinstance(target, bpy.types.Scene):
-                        if not echo:
-                            payload = collect_scene_update(target)
-                            self._scene_sync.last_scene_info_signature = self._scene_sync.scene_info_signature(payload)
-                        else:
-                            self._scene_sync.dirty_scene_info = True
-                self._send_write_ack(client, command, ok, error, target_uuid)
-            elif event == "DELETE_DATABLOCK":
-                ok, error, target_uuid = apply_delete_datablock(command)
-                if ok:
-                    did_write = True
-                    self._structure_dirty = True
-                self._send_write_ack(client, command, ok, error, target_uuid)
-            elif event == "WRITE_TEXT_BLOCK":
-                ok, error, _blk, text_uuid, result = apply_text_block_write(
-                    command, self._incoming_shm, self._uuid_owners, client_key=client
-                )
-                did_write = did_write or ok
-                self._send_write_ack(client, command, ok, error, text_uuid, result=result)
-            elif event == "WRITE_BINARY_BLOB":
-                ok, error, _tgt, target_uuid, result = apply_binary_blob_write(
-                    command, self._incoming_shm, scene, client_key=client
-                )
-                did_write = did_write or ok
-                self._send_write_ack(client, command, ok, error, target_uuid, result=result)
-            elif event in {"WRITE_RNA_PROPERTY", "READ_RNA_PROPERTY"}:
-                ok, error, _tgt, target_uuid, result = apply_rna_property(
-                    command, scene, read=(event == "READ_RNA_PROPERTY")
-                )
-                if event == "WRITE_RNA_PROPERTY":
-                    did_write = did_write or ok
-                    if ok and isinstance(_tgt, bpy.types.Scene):
-                        self._scene_sync.dirty_scene_info = True
-                    elif ok and isinstance(_tgt, bpy.types.Object):
-                        inst.dirty_modifiers.add(_tgt.as_pointer())
-                self._send_write_ack(client, command, ok, error, target_uuid, result=result)
-            elif event == "READ_IMAGE_PIXELS":
-                ok, error, img_uuid, result = apply_read_image_pixels(command, self.control)
-                self._send_write_ack(client, command, ok, error, img_uuid, result=result)
-            elif event == "EXEC_PYTHON":
-                stdout = ""
-                result = None
-                if not allow_exec_python():
-                    ok = False
-                    error = (
-                        "EXEC_PYTHON is disabled. Enable 'Allow remote script execution' "
-                        "in the ADLiveLink add-on preferences first."
-                    )
-                else:
-                    ok, error, result, stdout = apply_exec_python(
-                        command, self._incoming_shm, scene, client_key=client
-                    )
-                    did_write = True
-                    self._structure_dirty = True
-                    self._scene_sync.mark_all_dirty()
-                    inst.mark_all_dirty()
-                self._send_write_ack(client, command, ok, error, "", result=result, stdout=stdout)
             if idx + 1 < len(batch) and (perf_counter() - start_time) >= budget_seconds:
                 self._deferred_commands = batch[idx + 1:] + self._deferred_commands
+                self._materialize_deferred_payloads()
                 break
+        return did_write
+
+    def _execute_single_write_command(self, client, command: dict, scene, inst) -> bool:
+        did_write = False
+        if not isinstance(command, dict):
+            return False
+        event = command.get("event")
+        echo = bool(command.get("echo", False))
+        multi_client = self.control is not None and self.control.client_count() > 1
+        if event == "WRITE_MATERIAL_DATA":
+            ok, error, material, mat_uuid = apply_material_write(command, self._uuid_owners)
+            if ok and material is not None:
+                did_write = True
+                if not echo:
+                    payload = collect_material_update(material)
+                    inst.known_materials[mat_uuid] = inst.material_signature(payload)
+                    if multi_client:
+                        self.control.publish(payload, exclude_client=client)
+            self._send_write_ack(client, command, ok, error, mat_uuid)
+        elif event == "WRITE_MESH_VERTICES":
+            ok, error, mesh, mesh_uuid = apply_mesh_vertices_write(
+                command, self._incoming_shm, client_key=client
+            )
+            if ok and mesh is not None:
+                did_write = True
+                if not echo and not multi_client:
+                    self._geometry_sync.suppress_echo(mesh.as_pointer())
+            self._send_write_ack(client, command, ok, error, mesh_uuid)
+        elif event == "WRITE_MESH_DATA":
+            ok, error, mesh, mesh_uuid = apply_mesh_data_write(
+                command, self._incoming_shm, self._uuid_owners, scene, client_key=client
+            )
+            if ok and mesh is not None:
+                did_write = True
+                self._geometry_sync.mesh_topologies[mesh_uuid] = (
+                    len(mesh.vertices),
+                    len(mesh.loops),
+                    len(mesh.polygons),
+                )
+                if not echo and not multi_client:
+                    self._geometry_sync.suppress_echo(mesh.as_pointer())
+                if command.get("create_object", False):
+                    self._structure_dirty = True
+            self._send_write_ack(client, command, ok, error, mesh_uuid)
+        elif event == "WRITE_OBJECT_TRANSFORM":
+            ok, error, obj, obj_uuid = apply_object_transform_write(command)
+            if ok and obj is not None:
+                did_write = True
+                if not echo:
+                    mat_sig = inst.matrix_signature(obj)
+                    if obj_uuid in inst.object_matrices:
+                        inst.object_matrices[obj_uuid] = mat_sig
+                    if obj_uuid in inst.scene_object_matrices:
+                        inst.scene_object_matrices[obj_uuid] = mat_sig
+                    if "material_uuids" in command and obj_uuid in inst.instance_materials:
+                        inst.instance_materials[obj_uuid] = tuple(object_material_uuids(obj))
+                    if multi_client:
+                        self.control.publish(
+                            {
+                                "event": "OBJECT_TRANSFORM",
+                                "object_uuid": obj_uuid,
+                                "matrix_world": list(mat_sig),
+                            },
+                            exclude_client=client,
+                        )
+            self._send_write_ack(client, command, ok, error, obj_uuid)
+        elif event == "WRITE_MODIFIER":
+            ok, error, obj, obj_uuid, result = apply_modifier_write(command, self._uuid_owners, scene)
+            if ok and obj is not None:
+                did_write = True
+                if not echo:
+                    payload = collect_object_modifiers_update(obj)
+                    if payload.get("modifiers"):
+                        inst.known_modifiers[obj_uuid] = inst.modifiers_signature(payload)
+                        inst.modifier_quick[obj.as_pointer()] = inst.modifier_quick_signature(obj)
+                    else:
+                        inst.known_modifiers.pop(obj_uuid, None)
+                        inst.modifier_quick.pop(obj.as_pointer(), None)
+                    if multi_client:
+                        self.control.publish(payload, exclude_client=client)
+                else:
+                    inst.dirty_modifiers.add(obj.as_pointer())
+                self._structure_dirty = True
+                if obj_uuid in inst.object_matrices:
+                    self._record_pending_source(obj_uuid, geometry=True)
+            self._send_write_ack(client, command, ok, error, obj_uuid, result=result)
+        elif event == "WRITE_LIGHT_DATA":
+            ok, error, obj, obj_uuid = apply_light_write(command, self._uuid_owners, scene)
+            if ok and obj is not None:
+                did_write = True
+                if not echo:
+                    payload = collect_light_update(obj)
+                    inst.known_lights[obj_uuid] = inst.light_signature(payload)
+                    if multi_client:
+                        self.control.publish(payload, exclude_client=client)
+            self._send_write_ack(client, command, ok, error, obj_uuid)
+        elif event == "WRITE_WORLD_DATA":
+            ok, error, world, world_uuid = apply_world_write(command, scene)
+            if ok and world is not None:
+                did_write = True
+                if not echo:
+                    payload = collect_world_update(world)
+                    self._scene_sync.last_world_signature = self._scene_sync.world_signature(payload)
+                    if multi_client:
+                        self.control.publish(payload, exclude_client=client)
+            self._send_write_ack(client, command, ok, error, world_uuid)
+        elif event == "WRITE_CAMERA_DATA":
+            ok, error, obj, obj_uuid = apply_camera_write(command, self._uuid_owners, scene)
+            if ok and obj is not None:
+                did_write = True
+                if command.get("set_active", False):
+                    self._scene_sync.dirty_scene_info = True
+                if not echo:
+                    inst.record_scene_object(obj, obj_uuid)
+            self._send_write_ack(client, command, ok, error, obj_uuid)
+        elif event == "WRITE_VIEW_STATE":
+            ok, error, obj, obj_uuid = apply_view_state_write(command, scene)
+            if ok:
+                did_write = True
+                # The viewport/camera just moved because of us; drop the cached view
+                # signature so the next publish_view_update recomputes consistently.
+                self._viewport_sync.invalidate()
+                if obj is not None:
+                    inst.record_scene_object(obj, obj_uuid)
+            self._send_write_ack(client, command, ok, error, obj_uuid)
+        elif event == "WRITE_FRAME":
+            ok, error, frame = apply_frame_write(command, scene)
+            if ok:
+                did_write = True
+                if self._structure_dirty:
+                    self.publish_scene_structure_changes()
+                self.flush_dirty_objects()
+                self._flush_auxiliary_updates(scene)
+                self.publish_view_update()
+            self._send_write_ack(client, command, ok, error, str(frame))
+        elif event == "WRITE_CUSTOM_PROPERTIES":
+            ok, error, target, target_uuid = apply_custom_properties_write(command, scene)
+            if ok and target is not None:
+                did_write = True
+                if not echo and isinstance(target, bpy.types.Material):
+                    payload = collect_material_update(target)
+                    inst.known_materials[payload["material_uuid"]] = inst.material_signature(payload)
+                    if multi_client:
+                        self.control.publish(payload, exclude_client=client)
+                elif isinstance(target, bpy.types.Scene):
+                    if not echo:
+                        payload = collect_scene_update(target)
+                        self._scene_sync.last_scene_info_signature = self._scene_sync.scene_info_signature(payload)
+                        if multi_client:
+                            self.control.publish(payload, exclude_client=client)
+                    else:
+                        self._scene_sync.dirty_scene_info = True
+            self._send_write_ack(client, command, ok, error, target_uuid)
+        elif event == "DELETE_DATABLOCK":
+            ok, error, target_uuid = apply_delete_datablock(command)
+            if ok:
+                did_write = True
+                self._structure_dirty = True
+            self._send_write_ack(client, command, ok, error, target_uuid)
+        elif event == "WRITE_TEXT_BLOCK":
+            ok, error, _blk, text_uuid, result = apply_text_block_write(
+                command, self._incoming_shm, self._uuid_owners, client_key=client
+            )
+            did_write = did_write or ok
+            self._send_write_ack(client, command, ok, error, text_uuid, result=result)
+        elif event == "WRITE_BINARY_BLOB":
+            ok, error, _tgt, target_uuid, result = apply_binary_blob_write(
+                command, self._incoming_shm, scene, client_key=client
+            )
+            did_write = did_write or ok
+            self._send_write_ack(client, command, ok, error, target_uuid, result=result)
+        elif event in {"WRITE_RNA_PROPERTY", "READ_RNA_PROPERTY"}:
+            ok, error, _tgt, target_uuid, result = apply_rna_property(
+                command, scene, read=(event == "READ_RNA_PROPERTY")
+            )
+            if event == "WRITE_RNA_PROPERTY":
+                did_write = did_write or ok
+                if ok and isinstance(_tgt, bpy.types.Scene):
+                    self._scene_sync.dirty_scene_info = True
+                elif ok and isinstance(_tgt, bpy.types.Object):
+                    inst.dirty_modifiers.add(_tgt.as_pointer())
+            self._send_write_ack(client, command, ok, error, target_uuid, result=result)
+        elif event == "READ_IMAGE_PIXELS":
+            ok, error, img_uuid, result = apply_read_image_pixels(command, self.control)
+            self._send_write_ack(client, command, ok, error, img_uuid, result=result)
+        elif event == "EXEC_PYTHON":
+            stdout = ""
+            result = None
+            if not allow_exec_python():
+                ok = False
+                error = (
+                    "EXEC_PYTHON is disabled. Enable 'Allow remote script execution' "
+                    "in the ADLiveLink add-on preferences first."
+                )
+            else:
+                ok, error, result, stdout = apply_exec_python(
+                    command, self._incoming_shm, scene, client_key=client
+                )
+                did_write = True
+                self._structure_dirty = True
+                self._scene_sync.mark_all_dirty()
+                inst.mark_all_dirty()
+            self._send_write_ack(client, command, ok, error, "", result=result, stdout=stdout)
         return did_write
 
     def _handle_app_message(self, client, command: dict) -> None:
@@ -1189,7 +1429,11 @@ class LiveLinkRuntime:
         client_id = command.get("_client_id")
         if not client_id and self.control is not None:
             client_id = self.control.get_client_id(client)
-        ok, error, result = app_bus.dispatch(channel, payload, int(client_id or 0))
+        try:
+            cid = int(client_id or 0)
+        except (TypeError, ValueError):
+            cid = 0
+        ok, error, result = app_bus.dispatch(channel, payload, cid)
         self._send_write_ack(client, command, ok, error, channel, result=result)
 
     def _handle_set_subscriptions(self, client, command: dict) -> None:
@@ -1230,21 +1474,28 @@ class LiveLinkRuntime:
             _tag_view3d_redraw()
         client, command = self.control.next_command_with_client()
         while command is not None:
-            event = command.get("event")
-            if event == "REQUEST_SNAPSHOT":
-                if client is not None:
-                    self.control.mark_client_handshake_complete(client)
-                client_topics = self.control.get_client_topics(client) if client is not None else ALL_TOPICS
-                requested = client_topics & SCENE_TOPICS
-                if requested:
-                    self._pending_snapshot_topics.update(requested)
-                    self._snapshot_pending = True
-            elif event == "SET_SUBSCRIPTIONS":
-                self._handle_set_subscriptions(client, command)
-            elif event == "APP_MESSAGE":
-                self._handle_app_message(client, command)
-            elif event in _WRITE_COMMAND_EVENTS:
-                self._deferred_commands.append((client, command))
+            if isinstance(command, dict):
+                try:
+                    event = command.get("event")
+                    if event == "REQUEST_SNAPSHOT":
+                        if client is not None:
+                            self.control.mark_client_handshake_complete(client)
+                        client_topics = self.control.get_client_topics(client) if client is not None else ALL_TOPICS
+                        requested = client_topics & SCENE_TOPICS
+                        if requested:
+                            self._pending_snapshot_topics.update(requested)
+                            self._snapshot_pending = True
+                    elif event == "SET_SUBSCRIPTIONS":
+                        self._handle_set_subscriptions(client, command)
+                    elif event == "APP_MESSAGE":
+                        self._handle_app_message(client, command)
+                    elif event in _WRITE_COMMAND_EVENTS:
+                        self._deferred_commands.append((client, command))
+                except Exception as exc:
+                    import traceback
+
+                    traceback.print_exc()
+                    self._send_write_ack(client, command, False, f"{type(exc).__name__}: {exc}", "")
             client, command = self.control.next_command_with_client()
         for ev, cid in client_events:
             if ev != "connected":
@@ -1288,7 +1539,8 @@ class LiveLinkRuntime:
             )
             self._pending_snapshot_topics.clear()
             self._snapshot_pending = False
-            self._undo_diff_pending = False
+            if pending_topics >= (active_topics & SCENE_TOPICS):
+                self._undo_diff_pending = False
             if pending_topics & active_topics:
                 self.publish_scene_snapshot(topics=pending_topics, full_snapshot=True)
                 if TOPIC_VIEWPORT in pending_topics:
@@ -1365,6 +1617,8 @@ class LiveLinkRuntime:
             self._scene_sync.last_scene_info_poll = now
             if self._scene_sync.sync_scene_info(self.control, self._uuid_owners, scene, full_snapshot=False):
                 did_flush = True
+        if want_instances and self._poll_outliner_visibility(scene, now):
+            did_flush = True
         if want_instances and self._instances_sync.poll_modifiers(self.control, self._uuid_owners, scene, now):
             did_flush = True
         if TOPIC_UI_CONTEXT in active_topics and self._ui_context_sync.poll(self.control, now):
@@ -1425,7 +1679,13 @@ def _tag_view3d_redraw() -> None:
 
 
 def _timer_tick():
-    return runtime.timer_tick()
+    try:
+        return runtime.timer_tick()
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        return 0.05 if runtime._registered and runtime.control is not None else None
 
 
 def _on_view3d_draw():
@@ -1479,7 +1739,7 @@ def on_load_post(_dummy):
     if runtime.control is not None:
         runtime._update_session_file()
         runtime.control.mailboxes.clear()
-        if TOPIC_SCENE_META in runtime._active_topics():
+        if runtime._active_topics() & SCENE_TOPICS:
             runtime.control.publish({"event": "SCENE_LOADED"})
         runtime.publish_scene_snapshot()
 

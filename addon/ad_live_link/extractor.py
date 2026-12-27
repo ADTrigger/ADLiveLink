@@ -349,7 +349,7 @@ def _mesh_binary(
             mesh.loop_triangles.foreach_get("vertices", indices)
         offset += indices_bytes
         if triangle_count:
-            mat_indices = np.frombuffer(view[offset:offset + material_indices_bytes], dtype=np.int32)
+            mat_indices = np.frombuffer(view[offset:offset + material_indices_bytes], dtype=np.uint32)
             mesh.loop_triangles.foreach_get("material_index", mat_indices)
         offset += material_indices_bytes
         if has_uv:
@@ -408,6 +408,8 @@ def _mesh_binary(
                 if hasattr(mesh, "free_tangents"):
                     mesh.free_tangents()
             except RuntimeError:
+                if hasattr(mesh, "free_tangents"):
+                    mesh.free_tangents()
                 tan_dst.fill(0.0)
                 tan_dst[:, 0] = 1.0
                 tan_dst[:, 3] = 1.0
@@ -417,17 +419,28 @@ def _mesh_binary(
             for attr, _name, domain, _out_dtype, components, is_int, prop_name, src_count, out_count in generic_attrs:
                 attr_bytes = out_count * components * 4
                 np_dtype = np.int32 if is_int else np.float32
+                raw_data_type = str(getattr(attr, "data_type", "") or "")
+                if raw_data_type == "BOOLEAN":
+                    fetch_dtype = np.bool_
+                elif raw_data_type == "INT8":
+                    fetch_dtype = np.int8
+                else:
+                    fetch_dtype = np_dtype
                 dst_arr = np.frombuffer(view[offset:offset + attr_bytes], dtype=np_dtype)
                 if domain == "FACE":
                     if tri_poly_idx is None:
                         tri_poly_idx = _scratch_array(scratch, "tri_poly_idx", triangle_count, np.uint32)
                         mesh.loop_triangles.foreach_get("polygon_index", tri_poly_idx)
-                    src_arr = np.empty(src_count * components, dtype=np_dtype)
+                    src_arr = np.empty(src_count * components, dtype=fetch_dtype)
                     attr.data.foreach_get(prop_name, src_arr)
                     if components == 1:
                         dst_arr[:] = src_arr[tri_poly_idx]
                     else:
                         dst_arr.reshape(out_count, components)[:] = src_arr.reshape(src_count, components)[tri_poly_idx]
+                elif fetch_dtype != np_dtype:
+                    tmp_arr = np.empty(src_count * components, dtype=fetch_dtype)
+                    attr.data.foreach_get(prop_name, tmp_arr)
+                    dst_arr[:] = tmp_arr
                 else:
                     attr.data.foreach_get(prop_name, dst_arr)
                 offset += attr_bytes
@@ -435,7 +448,7 @@ def _mesh_binary(
     else:
         coordinates = array("f", [0.0]) * (vertex_count * 3)
         indices = array("I", [0]) * index_count
-        mat_indices = array("i", [0]) * triangle_count
+        mat_indices = array("I", [0]) * triangle_count
         if vertex_count:
             mesh.vertices.foreach_get("co", coordinates)
         if index_count:
@@ -755,7 +768,104 @@ def collect_mesh_vertices_update(mesh_uuid: str, evaluated_mesh, target=None) ->
     return metadata, payload
 
 
-def collect_instance_binding(instance, mesh_uuid: str, material_uuids: list[str | None] | None = None) -> dict:
+def collect_render_visible_collection_pointers(view_layer) -> set[int] | None:
+    """Return pointers of all collections in view_layer that are not excluded and not hidden in render."""
+
+    if view_layer is None:
+        return None
+    root = getattr(view_layer, "layer_collection", None)
+    if root is None:
+        return None
+    visible: set[int] = set()
+    stack = [root]
+    while stack:
+        lc = stack.pop()
+        if bool(getattr(lc, "exclude", False)):
+            continue
+        col = getattr(lc, "collection", None)
+        if col is None or bool(getattr(col, "hide_render", False)):
+            continue
+        visible.add(col.as_pointer())
+        children = getattr(lc, "children", None)
+        if children:
+            stack.extend(children)
+    return visible
+
+
+def object_outliner_visibility(
+    obj,
+    view_layer=None,
+    render_visible_collections: set[int] | None = None,
+) -> tuple[bool, bool]:
+    """Return (visible_viewport, visible_render) honoring object and collection Outliner toggles."""
+
+    if view_layer is None:
+        view_layer = getattr(bpy.context, "view_layer", None)
+    if view_layer is not None:
+        try:
+            visible_viewport = bool(obj.visible_get(view_layer=view_layer))
+        except Exception:
+            visible_viewport = not (bool(getattr(obj, "hide_viewport", False)) or bool(obj.hide_get()))
+    else:
+        visible_viewport = not (bool(getattr(obj, "hide_viewport", False)) or bool(obj.hide_get()))
+
+    if bool(getattr(obj, "hide_render", False)):
+        visible_render = False
+    else:
+        if render_visible_collections is None and view_layer is not None:
+            render_visible_collections = collect_render_visible_collection_pointers(view_layer)
+        if render_visible_collections is not None:
+            users = getattr(obj, "users_collection", ())
+            visible_render = any(col.as_pointer() in render_visible_collections for col in users) if users else True
+        else:
+            visible_render = True
+    return visible_viewport, visible_render
+
+
+def object_visibility_flags(obj) -> int:
+    """Pack Blender object ray-visibility flags into a 6-bit bitmask."""
+
+    flags = 0
+    if bool(getattr(obj, "visible_camera", True)):
+        flags |= 1 << 0
+    if bool(getattr(obj, "visible_diffuse", True)):
+        flags |= 1 << 1
+    if bool(getattr(obj, "visible_glossy", True)):
+        flags |= 1 << 2
+    if bool(getattr(obj, "visible_transmission", True)):
+        flags |= 1 << 3
+    if bool(getattr(obj, "visible_volume_scatter", True)):
+        flags |= 1 << 4
+    if bool(getattr(obj, "visible_shadow", True)):
+        flags |= 1 << 5
+    return flags
+
+
+def object_visibility_signature(
+    obj,
+    view_layer=None,
+    render_visible_collections: set[int] | None = None,
+) -> tuple[int, bool, bool, bool, bool]:
+    vis_vp, vis_rd = object_outliner_visibility(
+        obj, view_layer=view_layer, render_visible_collections=render_visible_collections
+    )
+    return (
+        object_visibility_flags(obj),
+        bool(getattr(obj, "is_shadow_catcher", False)),
+        bool(getattr(obj, "is_holdout", False)),
+        vis_vp,
+        vis_rd,
+    )
+
+
+def collect_instance_binding(
+    instance,
+    mesh_uuid: str,
+    material_uuids: list[str | None] | None = None,
+    *,
+    view_layer=None,
+    render_visible_collections: set[int] | None = None,
+) -> dict:
     """Create an INSTANCE_UPDATE binding an object instance to a shared mesh asset and material slots."""
 
     evaluated_obj = instance.object
@@ -763,6 +873,9 @@ def collect_instance_binding(instance, mesh_uuid: str, material_uuids: list[str 
     source_uuid, render_uuid = instance_uuid(instance)
     if material_uuids is None:
         material_uuids = object_material_uuids(original_obj)
+    vis_flags, is_shadow_catcher, is_holdout, vis_vp, vis_rd = object_visibility_signature(
+        original_obj, view_layer=view_layer, render_visible_collections=render_visible_collections
+    )
     return {
         "event": "INSTANCE_UPDATE",
         "object_uuid": render_uuid,
@@ -773,7 +886,50 @@ def collect_instance_binding(instance, mesh_uuid: str, material_uuids: list[str 
         "name": original_obj.name,
         "material_uuids": material_uuids,
         "collections": object_collection_names(original_obj),
+        "visibility_flags": vis_flags,
+        "is_shadow_catcher": is_shadow_catcher,
+        "is_holdout": is_holdout,
+        "visible_viewport": vis_vp,
+        "visible_render": vis_rd,
         "matrix_world": _matrix_values(instance.matrix_world),
+    }
+
+
+def collect_object_instance_binding(
+    obj,
+    matrix_world,
+    mesh_uuid: str,
+    material_uuids: list[str | None] | None = None,
+    *,
+    object_uuid: str | None = None,
+    view_layer=None,
+    render_visible_collections: set[int] | None = None,
+) -> dict:
+    """Create an INSTANCE_UPDATE directly from a Blender object (e.g., fast-path or viewport-hidden render-only object)."""
+
+    oid = object_uuid or ensure_uuid(obj)
+    if material_uuids is None:
+        material_uuids = object_material_uuids(obj)
+    vis_flags, is_shadow_catcher, is_holdout, vis_vp, vis_rd = object_visibility_signature(
+        obj, view_layer=view_layer, render_visible_collections=render_visible_collections
+    )
+    mat_list = list(matrix_world) if isinstance(matrix_world, (list, tuple)) else _matrix_values(matrix_world)
+    return {
+        "event": "INSTANCE_UPDATE",
+        "object_uuid": oid,
+        "source_uuid": oid,
+        "mesh_uuid": mesh_uuid,
+        "is_instance": False,
+        "object_type": obj.type,
+        "name": obj.name,
+        "material_uuids": material_uuids,
+        "collections": object_collection_names(obj),
+        "visibility_flags": vis_flags,
+        "is_shadow_catcher": is_shadow_catcher,
+        "is_holdout": is_holdout,
+        "visible_viewport": vis_vp,
+        "visible_render": vis_rd,
+        "matrix_world": mat_list,
     }
 
 
@@ -830,8 +986,233 @@ def collect_material_update(material) -> dict:
         "metallic": metallic,
         "roughness": roughness,
         "use_nodes": bool(getattr(material, "use_nodes", False)),
+        "surface_render_method": str(getattr(material, "surface_render_method", "DITHERED") or "DITHERED"),
+        "use_backface_culling": bool(getattr(material, "use_backface_culling", False)),
+        "displacement_method": str(getattr(material, "displacement_method", "BUMP") or "BUMP"),
+        "pass_index": int(getattr(material, "pass_index", 0)),
         "textures": textures,
         "custom_properties": collect_custom_properties(material),
+    }
+
+
+def _socket_default_to_json(socket):
+    if not hasattr(socket, "default_value"):
+        return None
+    val = socket.default_value
+    if isinstance(val, (bool, int, float, str)):
+        return val
+    try:
+        return [float(x) for x in val]
+    except TypeError:
+        return None
+
+
+def _extract_shader_node_properties(node) -> dict:
+    props: dict = {}
+    for attr in (
+        "operation",
+        "blend_type",
+        "use_clamp",
+        "clamp_result",
+        "clamp_factor",
+        "data_type",
+        "factor_mode",
+        "distribution",
+        "subsurface_method",
+        "component",
+        "interpolation",
+        "projection",
+        "extension",
+        "projection_blend",
+        "vector_type",
+        "space",
+        "invert",
+        "noise_type",
+        "noise_dimensions",
+        "voronoi_dimensions",
+        "feature",
+        "distance",
+        "wave_type",
+        "bands_direction",
+        "rings_direction",
+        "wave_profile",
+        "gradient_type",
+        "musgrave_dimensions",
+        "musgrave_type",
+        "normalize",
+        "uv_map",
+        "attribute_name",
+        "attribute_type",
+        "from_instancer",
+        "target",
+        "is_active_output",
+        "samples",
+        "only_local",
+        "inside",
+    ):
+        if hasattr(node, attr):
+            val = getattr(node, attr)
+            if isinstance(val, (bool, int, float, str)):
+                props[attr] = val
+    if node.type == "TEX_IMAGE" or node.type == "TEX_ENVIRONMENT":
+        img = getattr(node, "image", None)
+        if img is not None:
+            cs = getattr(img, "colorspace_settings", None)
+            props["image_uuid"] = ensure_uuid(img)
+            props["image_name"] = str(img.name)
+            props["colorspace"] = str(getattr(cs, "name", "") or "") if cs is not None else ""
+    if node.type == "VALTORGB" and getattr(node, "color_ramp", None) is not None:
+        cr = node.color_ramp
+        props["color_mode"] = str(getattr(cr, "color_mode", "RGB"))
+        props["interpolation"] = str(getattr(cr, "interpolation", "LINEAR"))
+        props["hue_interpolation"] = str(getattr(cr, "hue_interpolation", "NEAR"))
+        props["elements"] = [
+            {"position": float(el.position), "color": [float(c) for c in el.color[:4]]}
+            for el in cr.elements
+        ]
+    return props
+
+
+def _flatten_shader_tree(node_tree, prefix: str, out_nodes: list[dict], out_links: list[dict], depth: int = 0) -> tuple[dict[str, tuple[str, int]], dict[str, list[tuple[str, int]]]]:
+    """Flatten a Blender ShaderNodeTree (expanding ShaderNodeGroup up to depth 8) into a flat DAG."""
+    if node_tree is None or depth > 8:
+        return {}, {}
+    # Map group interface outputs -> internal source (node_id, socket_idx) and inputs -> internal sinks.
+    group_inputs: dict[str, list[tuple[str, int]]] = {}
+    group_outputs: dict[str, tuple[str, int]] = {}
+
+    sub_input_maps: dict[str, dict[str, list[tuple[str, int]]]] = {}
+    sub_output_maps: dict[str, dict[str, tuple[str, int]]] = {}
+
+    for node in node_tree.nodes:
+        if node.mute:
+            continue
+        if node.type == "GROUP" and getattr(node, "node_tree", None) is not None:
+            sub_prefix = f"{prefix}{node.name}/"
+            sub_in, sub_out = _flatten_shader_tree(node.node_tree, sub_prefix, out_nodes, out_links, depth + 1)
+            sub_input_maps[node.name] = sub_in
+            sub_output_maps[node.name] = sub_out
+            continue
+        if node.type in {"GROUP_INPUT", "GROUP_OUTPUT", "REROUTE", "FRAME"}:
+            continue
+        node_id = f"{prefix}{node.name}"
+        inputs_default: list[dict] = []
+        for idx, sock in enumerate(node.inputs):
+            if not sock.is_linked:
+                dv = _socket_default_to_json(sock)
+                if dv is not None:
+                    inputs_default.append({"index": idx, "name": str(sock.name), "default": dv})
+        out_nodes.append(
+            {
+                "id": node_id,
+                "name": str(node.name),
+                "bl_idname": str(node.bl_idname),
+                "type": str(node.type),
+                "properties": _extract_shader_node_properties(node),
+                "inputs": inputs_default,
+            }
+        )
+
+    def _socket_index(sockets, sock) -> int:
+        for i, s in enumerate(sockets):
+            if s == sock:
+                return i
+        return 0
+
+    def _resolve_source(sock, visited: set[int]) -> tuple[str, int] | None:
+        node = sock.node
+        if node.type == "REROUTE":
+            if node.as_pointer() in visited:
+                return None
+            visited.add(node.as_pointer())
+            if node.inputs and node.inputs[0].is_linked:
+                return _resolve_source(node.inputs[0].links[0].from_socket, visited)
+            return None
+        if node.type == "GROUP":
+            out_map = sub_output_maps.get(node.name)
+            if out_map is not None:
+                key = str(getattr(sock, "identifier", "") or sock.name)
+                return out_map.get(key) or out_map.get(sock.name)
+            return None
+        if node.type == "GROUP_INPUT":
+            return ("__GROUP_INPUT__", _socket_index(node.outputs, sock))
+        if node.mute:
+            return None
+        return (f"{prefix}{node.name}", _socket_index(node.outputs, sock))
+
+    for link in node_tree.links:
+        if not link.is_valid or getattr(link, "is_muted", False):
+            continue
+        src = _resolve_source(link.from_socket, set())
+        if src is None:
+            continue
+        to_node = link.to_node
+        to_sock = link.to_socket
+        if to_node.type == "REROUTE" or to_node.mute:
+            continue
+        if to_node.type == "GROUP_OUTPUT":
+            if src[0] != "__GROUP_INPUT__":
+                key = str(getattr(to_sock, "identifier", "") or to_sock.name)
+                group_outputs[key] = src
+                group_outputs[to_sock.name] = src
+            continue
+        if to_node.type == "GROUP":
+            in_map = sub_input_maps.get(to_node.name)
+            if in_map is not None:
+                key = str(getattr(to_sock, "identifier", "") or to_sock.name)
+                targets = in_map.get(key) or in_map.get(to_sock.name) or []
+                for t_id, t_idx in targets:
+                    if src[0] == "__GROUP_INPUT__":
+                        gkey = str(getattr(link.from_socket, "identifier", "") or link.from_socket.name)
+                        group_inputs.setdefault(gkey, []).append((t_id, t_idx))
+                        group_inputs.setdefault(link.from_socket.name, []).append((t_id, t_idx))
+                    else:
+                        out_links.append(
+                            {
+                                "from_node": src[0],
+                                "from_socket_index": src[1],
+                                "to_node": t_id,
+                                "to_socket_index": t_idx,
+                            }
+                        )
+            continue
+        to_id = f"{prefix}{to_node.name}"
+        to_idx = _socket_index(to_node.inputs, to_sock)
+        if src[0] == "__GROUP_INPUT__":
+            gkey = str(getattr(link.from_socket, "identifier", "") or link.from_socket.name)
+            group_inputs.setdefault(gkey, []).append((to_id, to_idx))
+            group_inputs.setdefault(link.from_socket.name, []).append((to_id, to_idx))
+        else:
+            out_links.append(
+                {
+                    "from_node": src[0],
+                    "from_socket_index": src[1],
+                    "to_node": to_id,
+                    "to_socket_index": to_idx,
+                }
+            )
+    return group_inputs, group_outputs
+
+
+def collect_material_tree_update(material) -> dict:
+    """Extract a flattened DAG representation of Blender's native ShaderNodeTree."""
+
+    nodes: list[dict] = []
+    links: list[dict] = []
+    use_nodes = bool(getattr(material, "use_nodes", False))
+    node_tree = getattr(material, "node_tree", None)
+    if use_nodes and node_tree is not None:
+        _flatten_shader_tree(node_tree, "", nodes, links, 0)
+    return {
+        "event": "MATERIAL_TREE_UPDATE",
+        "material_uuid": ensure_uuid(material),
+        "name": str(material.name),
+        "use_nodes": use_nodes,
+        "surface_render_method": str(getattr(material, "surface_render_method", "DITHERED") or "DITHERED"),
+        "use_backface_culling": bool(getattr(material, "use_backface_culling", False)),
+        "displacement_method": str(getattr(material, "displacement_method", "BUMP") or "BUMP"),
+        "nodes": nodes,
+        "links": links,
     }
 
 
@@ -901,11 +1282,50 @@ def collect_armature_update(obj, depsgraph=None) -> dict:
     }
 
 
-def collect_light_update(obj, depsgraph=None) -> dict:
-    """Extract light object transform and photometric parameters."""
+def _collect_light_linking_collection(collection) -> tuple[str, list[str]]:
+    """Expand a Blender Light Linking collection into (mode, sorted object UUIDs)."""
+
+    if collection is None:
+        return "ALL", []
+    included: set[str] = set()
+    excluded: set[str] = set()
+    col_objs = getattr(collection, "collection_objects", None)
+    if col_objs is not None:
+        for item in col_objs:
+            target = getattr(item, "object", None)
+            if target is None:
+                continue
+            state = str(getattr(getattr(item, "light_linking", None), "link_state", "INCLUDE") or "INCLUDE")
+            uid = ensure_uuid(target)
+            if state == "EXCLUDE":
+                excluded.add(uid)
+            else:
+                included.add(uid)
+    else:
+        for target in getattr(collection, "all_objects", ()):
+            included.add(ensure_uuid(target))
+    if included:
+        return "INCLUDE", sorted(included - excluded)
+    if excluded:
+        return "EXCLUDE", sorted(excluded)
+    return "ALL", []
+
+
+def collect_light_update(
+    obj,
+    depsgraph=None,
+    *,
+    view_layer=None,
+    render_visible_collections: set[int] | None = None,
+) -> dict:
+    """Extract light object transform, full photometric parameters, visibility, and light linking."""
 
     evaluated_obj = obj.evaluated_get(depsgraph) if depsgraph is not None else obj
     light = obj.data
+    vl = view_layer or getattr(depsgraph, "view_layer", None) or getattr(bpy.context, "view_layer", None)
+    vis_vp, vis_rd = object_outliner_visibility(
+        obj, view_layer=vl, render_visible_collections=render_visible_collections
+    )
     data = {
         "event": "LIGHT_UPDATE",
         "object_uuid": ensure_uuid(obj),
@@ -914,10 +1334,22 @@ def collect_light_update(obj, depsgraph=None) -> dict:
         "light_type": light.type,
         "color": [float(c) for c in light.color[:3]],
         "energy": float(light.energy),
+        "exposure": float(getattr(light, "exposure", 0.0)),
+        "normalize": bool(getattr(light, "normalize", True)),
+        "use_shadow": bool(getattr(light, "use_shadow", True)),
+        "use_custom_distance": bool(getattr(light, "use_custom_distance", False)),
+        "cutoff_distance": float(getattr(light, "cutoff_distance", 40.0)),
+        "diffuse_factor": float(getattr(light, "diffuse_factor", 1.0)),
+        "specular_factor": float(getattr(light, "specular_factor", 1.0)),
+        "transmission_factor": float(getattr(light, "transmission_factor", 1.0)),
+        "volume_factor": float(getattr(light, "volume_factor", 1.0)),
+        "visible_viewport": vis_vp,
+        "visible_render": vis_rd,
         "matrix_world": _matrix_values(evaluated_obj.matrix_world),
     }
     if light.type in {"POINT", "SPOT"}:
         data["shadow_soft_size"] = float(getattr(light, "shadow_soft_size", 0.1))
+        data["use_soft_falloff"] = bool(getattr(light, "use_soft_falloff", False))
     if light.type == "SUN":
         data["angle"] = float(getattr(light, "angle", 0.00918))
     if light.type == "SPOT":
@@ -927,38 +1359,151 @@ def collect_light_update(obj, depsgraph=None) -> dict:
         data["shape"] = getattr(light, "shape", "SQUARE")
         data["size"] = float(getattr(light, "size", 1.0))
         data["size_y"] = float(getattr(light, "size_y", 1.0))
+        data["spread"] = float(getattr(light, "spread", 3.141592653589793))
+        data["is_portal"] = bool(getattr(light, "is_portal", False))
+    ll = getattr(obj, "light_linking", None)
+    if ll is not None:
+        ll_mode, ll_uuids = _collect_light_linking_collection(getattr(ll, "receiver_collection", None))
+        sl_mode, sl_uuids = _collect_light_linking_collection(getattr(ll, "blocker_collection", None))
+        data["light_link_mode"] = ll_mode
+        data["light_link_uuids"] = ll_uuids
+        data["shadow_link_mode"] = sl_mode
+        data["shadow_link_uuids"] = sl_uuids
     return data
 
 
+def _extract_bg_node_info(bg_node) -> tuple[list[float], float, str | None, str | None, str, list[float], list[float]]:
+    color = [0.05, 0.05, 0.05]
+    strength = 1.0
+    env_texture = None
+    env_image_uuid = None
+    env_projection = "EQUIRECTANGULAR"
+    env_rotation = [0.0, 0.0, 0.0]
+    env_scale = [1.0, 1.0, 1.0]
+    col_in = bg_node.inputs.get("Color")
+    if col_in is not None:
+        if hasattr(col_in, "default_value"):
+            color = [float(c) for c in col_in.default_value[:3]]
+        if col_in.is_linked and col_in.links:
+            from_node = col_in.links[0].from_node
+            if from_node.type == "TEX_ENVIRONMENT" and from_node.image is not None:
+                env_texture = bpy.path.abspath(from_node.image.filepath) or from_node.image.name
+                env_image_uuid = ensure_uuid(from_node.image)
+                env_projection = str(getattr(from_node, "projection", "EQUIRECTANGULAR") or "EQUIRECTANGULAR")
+                vec_in = from_node.inputs.get("Vector")
+                if vec_in is not None and vec_in.is_linked and vec_in.links:
+                    map_node = vec_in.links[0].from_node
+                    if map_node.type == "MAPPING":
+                        rot_in = map_node.inputs.get("Rotation")
+                        if rot_in is not None and hasattr(rot_in, "default_value"):
+                            env_rotation = [float(v) for v in rot_in.default_value[:3]]
+                        scl_in = map_node.inputs.get("Scale")
+                        if scl_in is not None and hasattr(scl_in, "default_value"):
+                            env_scale = [float(v) for v in scl_in.default_value[:3]]
+    str_in = bg_node.inputs.get("Strength")
+    if str_in is not None and hasattr(str_in, "default_value"):
+        strength = float(str_in.default_value)
+    return color, strength, env_texture, env_image_uuid, env_projection, env_rotation, env_scale
+
+
 def collect_world_update(world) -> dict:
-    """Extract world background color, strength, and linked environment texture path if any."""
+    """Extract world background color, strength, HDRI texture/UUID, Mapping rotation/scale, and camera ray split."""
 
     color = [float(c) for c in getattr(world, "color", (0.05, 0.05, 0.05))[:3]]
     strength = 1.0
     env_texture = None
+    env_image_uuid = None
+    env_projection = "EQUIRECTANGULAR"
+    env_rotation = [0.0, 0.0, 0.0]
+    env_scale = [1.0, 1.0, 1.0]
+    camera_bg_color = None
+    camera_bg_strength = None
     node_tree = getattr(world, "node_tree", None)
     if getattr(world, "use_nodes", False) and node_tree is not None:
+        out_node = None
         for node in node_tree.nodes:
-            if node.type == "BACKGROUND":
-                col_in = node.inputs.get("Color")
-                if col_in is not None:
-                    if hasattr(col_in, "default_value"):
-                        color = [float(c) for c in col_in.default_value[:3]]
-                    if col_in.is_linked and col_in.links:
-                        from_node = col_in.links[0].from_node
-                        if from_node.type == "TEX_ENVIRONMENT" and from_node.image is not None:
-                            env_texture = bpy.path.abspath(from_node.image.filepath) or from_node.image.name
-                str_in = node.inputs.get("Strength")
-                if str_in is not None and hasattr(str_in, "default_value"):
-                    strength = float(str_in.default_value)
+            if node.type == "OUTPUT_WORLD" and getattr(node, "is_active_output", True):
+                out_node = node
                 break
-    return {
+        surf_in = out_node.inputs.get("Surface") if out_node is not None else None
+        if surf_in is not None and surf_in.is_linked and surf_in.links:
+            root = surf_in.links[0].from_node
+            if root.type == "BACKGROUND":
+                color, strength, env_texture, env_image_uuid, env_projection, env_rotation, env_scale = _extract_bg_node_info(root)
+            elif root.type == "MIX_SHADER":
+                fac_in = root.inputs.get("Fac")
+                is_cam_split = (
+                    fac_in is not None
+                    and fac_in.is_linked
+                    and fac_in.links
+                    and fac_in.links[0].from_node.type == "LIGHT_PATH"
+                    and fac_in.links[0].from_socket.name == "Is Camera Ray"
+                )
+                s1 = root.inputs[1].links[0].from_node if len(root.inputs) > 1 and root.inputs[1].is_linked else None
+                s2 = root.inputs[2].links[0].from_node if len(root.inputs) > 2 and root.inputs[2].is_linked else None
+                if is_cam_split and s1 is not None and s1.type == "BACKGROUND":
+                    color, strength, env_texture, env_image_uuid, env_projection, env_rotation, env_scale = _extract_bg_node_info(s1)
+                    if s2 is not None and s2.type == "BACKGROUND":
+                        c_col, c_str, *_ = _extract_bg_node_info(s2)
+                        camera_bg_color = c_col
+                        camera_bg_strength = c_str
+                elif s1 is not None and s1.type == "BACKGROUND":
+                    color, strength, env_texture, env_image_uuid, env_projection, env_rotation, env_scale = _extract_bg_node_info(s1)
+        else:
+            for node in node_tree.nodes:
+                if node.type == "BACKGROUND":
+                    color, strength, env_texture, env_image_uuid, env_projection, env_rotation, env_scale = _extract_bg_node_info(node)
+                    break
+    payload = {
         "event": "WORLD_UPDATE",
         "world_uuid": ensure_uuid(world),
         "name": world.name,
         "color": color,
         "strength": strength,
         "environment_texture": env_texture,
+        "environment_image_uuid": env_image_uuid,
+        "environment_projection": env_projection,
+        "environment_rotation": env_rotation,
+        "environment_scale": env_scale,
+    }
+    if camera_bg_color is not None:
+        payload["camera_bg_color"] = camera_bg_color
+        payload["camera_bg_strength"] = camera_bg_strength if camera_bg_strength is not None else 1.0
+    return payload
+
+
+def collect_camera_dof(camera_object, depsgraph=None) -> dict:
+    """Extract physical depth-of-field parameters, resolving focus_object to world-space distance."""
+
+    cam = camera_object.data
+    dof = getattr(cam, "dof", None)
+    if dof is None:
+        return {
+            "use_dof": False,
+            "focus_distance": 10.0,
+            "aperture_fstop": 2.8,
+            "aperture_blades": 0,
+            "aperture_rotation": 0.0,
+            "aperture_ratio": 1.0,
+        }
+    focus_dist = float(getattr(dof, "focus_distance", 10.0))
+    focus_obj = getattr(dof, "focus_object", None)
+    if focus_obj is not None:
+        try:
+            eval_cam = camera_object.evaluated_get(depsgraph) if depsgraph is not None else camera_object
+            eval_focus = focus_obj.evaluated_get(depsgraph) if depsgraph is not None else focus_obj
+            cam_pos = eval_cam.matrix_world.translation
+            target_pos = eval_focus.matrix_world.translation
+            focus_dist = max(0.001, float((target_pos - cam_pos).length))
+        except Exception:
+            pass
+    return {
+        "use_dof": bool(getattr(dof, "use_dof", False)),
+        "focus_distance": focus_dist,
+        "aperture_fstop": float(getattr(dof, "aperture_fstop", 2.8)),
+        "aperture_blades": int(getattr(dof, "aperture_blades", 0)),
+        "aperture_rotation": float(getattr(dof, "aperture_rotation", 0.0)),
+        "aperture_ratio": float(getattr(dof, "aperture_ratio", 1.0)),
     }
 
 
@@ -980,9 +1525,14 @@ def collect_scene_object_update(obj, depsgraph=None) -> dict:
             "camera_type": cam.type,
             "lens_mm": float(cam.lens),
             "sensor_width_mm": float(cam.sensor_width),
+            "sensor_height_mm": float(getattr(cam, "sensor_height", 24.0)),
+            "sensor_fit": str(getattr(cam, "sensor_fit", "AUTO") or "AUTO"),
+            "shift_x": float(getattr(cam, "shift_x", 0.0)),
+            "shift_y": float(getattr(cam, "shift_y", 0.0)),
             "ortho_scale": float(cam.ortho_scale),
             "clip_start": float(cam.clip_start),
             "clip_end": float(cam.clip_end),
+            "dof": collect_camera_dof(obj, depsgraph),
         }
     return data
 
@@ -1058,6 +1608,9 @@ def collect_scene_update(scene) -> dict:
         "look": look,
         "exposure": exposure,
         "gamma": gamma,
+        "use_motion_blur": bool(getattr(render, "use_motion_blur", False)),
+        "motion_blur_shutter": float(getattr(render, "motion_blur_shutter", 0.5)),
+        "motion_blur_position": str(getattr(render, "motion_blur_position", "CENTER") or "CENTER"),
         "custom_properties": collect_custom_properties(scene),
     }
 

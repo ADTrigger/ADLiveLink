@@ -80,6 +80,8 @@ class InstanceData:
     name: str
     object_type: str = "MESH"
     is_instance: bool = False
+    visible_viewport: bool = True
+    visible_render: bool = True
     material_uuids: list[str | None] = field(default_factory=list)
     matrix_world: np.ndarray = field(default_factory=lambda: np.eye(4, dtype=np.float32))
 
@@ -197,6 +199,8 @@ class LightData:
     light_type: str
     color: tuple[float, float, float] = (1.0, 1.0, 1.0)
     energy: float = 0.0
+    visible_viewport: bool = True
+    visible_render: bool = True
     matrix_world: np.ndarray = field(default_factory=lambda: np.eye(4, dtype=np.float32))
     extra: dict[str, Any] = field(default_factory=dict)
 

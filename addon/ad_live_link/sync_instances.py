@@ -11,8 +11,10 @@ from .extractor import (
     collect_armature_update,
     collect_image_update,
     collect_light_update,
+    collect_material_tree_update,
     collect_material_update,
     collect_object_modifiers_update,
+    collect_render_visible_collection_pointers,
     collect_scene_object_update,
     fast_value_signature,
 )
@@ -28,8 +30,10 @@ class RenderInstancesSyncer:
         self.known_instances: dict[int, set[str]] = {}
         self.instance_meshes: dict[str, str] = {}
         self.instance_materials: dict[str, tuple] = {}
+        self.instance_visibility: dict[str, tuple] = {}
         self.object_matrices: dict[str, tuple] = {}
         self.known_materials: dict[str, tuple] = {}
+        self.known_material_trees: dict[str, str] = {}
         self.known_images: dict[str, tuple] = {}
         self.known_lights: dict[str, tuple] = {}
         self.known_armatures: dict[str, str] = {}
@@ -60,8 +64,10 @@ class RenderInstancesSyncer:
         self.known_instances.clear()
         self.instance_meshes.clear()
         self.instance_materials.clear()
+        self.instance_visibility.clear()
         self.object_matrices.clear()
         self.known_materials.clear()
+        self.known_material_trees.clear()
         self.known_images.clear()
         self.known_lights.clear()
         self.known_armatures.clear()
@@ -137,6 +143,10 @@ class RenderInstancesSyncer:
             payload["metallic"],
             payload["roughness"],
             payload["use_nodes"],
+            payload.get("surface_render_method", "DITHERED"),
+            payload.get("use_backface_culling", False),
+            payload.get("displacement_method", "BUMP"),
+            payload.get("pass_index", 0),
             tex_sig,
             custom_sig,
         )
@@ -159,16 +169,12 @@ class RenderInstancesSyncer:
         )
 
     @staticmethod
-    def armature_signature(payload: dict) -> str:
-        return json.dumps(
-            {
-                "name": payload["name"],
-                "data_uuid": payload["data_uuid"],
-                "matrix_world": payload["matrix_world"],
-                "bones": payload["bones"],
-            },
-            sort_keys=True,
-            separators=(",", ":"),
+    def armature_signature(payload: dict) -> tuple:
+        return (
+            payload["name"],
+            payload["data_uuid"],
+            tuple(payload["matrix_world"]),
+            fast_value_signature(payload["bones"]),
         )
 
     @staticmethod
@@ -179,6 +185,16 @@ class RenderInstancesSyncer:
             payload["light_type"],
             tuple(payload["color"]),
             payload["energy"],
+            payload.get("exposure", 0.0),
+            payload.get("normalize", True),
+            payload.get("use_shadow", True),
+            payload.get("use_custom_distance", False),
+            payload.get("cutoff_distance", 40.0),
+            payload.get("use_soft_falloff"),
+            payload.get("diffuse_factor", 1.0),
+            payload.get("specular_factor", 1.0),
+            payload.get("transmission_factor", 1.0),
+            payload.get("volume_factor", 1.0),
             tuple(payload["matrix_world"]),
             payload.get("shadow_soft_size"),
             payload.get("angle"),
@@ -187,11 +203,19 @@ class RenderInstancesSyncer:
             payload.get("shape"),
             payload.get("size"),
             payload.get("size_y"),
+            payload.get("spread"),
+            payload.get("is_portal"),
+            payload.get("light_link_mode"),
+            tuple(payload.get("light_link_uuids") or ()),
+            payload.get("shadow_link_mode"),
+            tuple(payload.get("shadow_link_uuids") or ()),
+            bool(payload.get("visible_viewport", True)),
+            bool(payload.get("visible_render", True)),
         )
 
     @staticmethod
-    def modifiers_signature(payload: dict) -> str:
-        return json.dumps(payload.get("modifiers") or [], sort_keys=True, separators=(",", ":"))
+    def modifiers_signature(payload: dict) -> tuple:
+        return fast_value_signature(payload.get("modifiers") or [])
 
     @staticmethod
     def modifier_quick_signature(obj) -> tuple:
@@ -254,6 +278,34 @@ class RenderInstancesSyncer:
         self.last_material_count = len(bpy.data.materials)
         return published
 
+    def sync_material_trees(self, control, uuid_owners, *, full_snapshot: bool = False, dirty_pointers=None) -> bool:
+        published = False
+        if dirty_pointers is not None and not full_snapshot:
+            for material in bpy.data.materials:
+                if material.as_pointer() not in dirty_pointers:
+                    continue
+                ensure_unique_uuid(material, uuid_owners)
+                payload = collect_material_tree_update(material)
+                mat_uuid = payload["material_uuid"]
+                sig = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+                if self.known_material_trees.get(mat_uuid) != sig:
+                    control.publish(payload)
+                    published = True
+                self.known_material_trees[mat_uuid] = sig
+            return published
+        current = {}
+        for material in bpy.data.materials:
+            ensure_unique_uuid(material, uuid_owners)
+            payload = collect_material_tree_update(material)
+            mat_uuid = payload["material_uuid"]
+            sig = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            current[mat_uuid] = sig
+            if full_snapshot or self.known_material_trees.get(mat_uuid) != sig:
+                control.publish(payload)
+                published = True
+        self.known_material_trees = current
+        return published
+
     def sync_modifiers(self, control, uuid_owners, scene, *, full_snapshot: bool = False, dirty_pointers=None) -> bool:
         if scene is None:
             return False
@@ -293,6 +345,8 @@ class RenderInstancesSyncer:
         self, control, uuid_owners, depsgraph, scene, *, full_snapshot: bool = False, dirty_pointers=None
     ) -> bool:
         published = False
+        view_layer = getattr(depsgraph, "view_layer", None) or getattr(bpy.context, "view_layer", None)
+        render_vis_cols = collect_render_visible_collection_pointers(view_layer)
         if dirty_pointers is not None and not full_snapshot:
             for obj in scene.objects:
                 if obj.type != "LIGHT" or obj.data is None:
@@ -301,7 +355,9 @@ class RenderInstancesSyncer:
                     continue
                 ensure_unique_uuid(obj, uuid_owners)
                 ensure_unique_uuid(obj.data, uuid_owners)
-                payload = collect_light_update(obj, depsgraph)
+                payload = collect_light_update(
+                    obj, depsgraph, view_layer=view_layer, render_visible_collections=render_vis_cols
+                )
                 light_uuid = payload["object_uuid"]
                 sig = self.light_signature(payload)
                 if self.known_lights.get(light_uuid) != sig:
@@ -316,7 +372,9 @@ class RenderInstancesSyncer:
                 continue
             ensure_unique_uuid(obj, uuid_owners)
             ensure_unique_uuid(obj.data, uuid_owners)
-            payload = collect_light_update(obj, depsgraph)
+            payload = collect_light_update(
+                obj, depsgraph, view_layer=view_layer, render_visible_collections=render_vis_cols
+            )
             light_uuid = payload["object_uuid"]
             sig = self.light_signature(payload)
             current[light_uuid] = sig
@@ -357,7 +415,7 @@ class RenderInstancesSyncer:
                 payload["object_type"],
                 payload["name"],
                 payload["data_uuid"],
-                tuple(sorted(cam_info.items())) if cam_info is not None else None,
+                fast_value_signature(cam_info) if cam_info is not None else None,
             )
             mat_sig = tuple(payload["matrix_world"])
             if not selective:
@@ -501,7 +559,7 @@ class RenderInstancesSyncer:
         if len(scene.objects) != last_scene_object_count:
             self.dirty_scene_objects_full = True
 
-    def flush_materials(self, control, uuid_owners) -> bool:
+    def flush_materials(self, control, uuid_owners, *, include_trees: bool = False) -> bool:
         if not (self.dirty_materials or self.dirty_materials_full):
             return False
         dirty_pointers = self.dirty_materials
@@ -509,8 +567,14 @@ class RenderInstancesSyncer:
         self.dirty_materials = set()
         self.dirty_materials_full = False
         if full:
-            return self.sync_materials(control, uuid_owners, full_snapshot=False)
-        return self.sync_materials(control, uuid_owners, dirty_pointers=dirty_pointers)
+            published = self.sync_materials(control, uuid_owners, full_snapshot=False)
+            if include_trees:
+                published = self.sync_material_trees(control, uuid_owners, full_snapshot=False) or published
+            return published
+        published = self.sync_materials(control, uuid_owners, dirty_pointers=dirty_pointers)
+        if include_trees:
+            published = self.sync_material_trees(control, uuid_owners, dirty_pointers=dirty_pointers) or published
+        return published
 
     def flush_rest(self, control, uuid_owners, depsgraph, scene) -> tuple[bool, object]:
         published = False
@@ -590,6 +654,6 @@ class RenderInstancesSyncer:
             payload["object_type"],
             payload["name"],
             payload["data_uuid"],
-            tuple(sorted(cam_info.items())) if cam_info is not None else None,
+            fast_value_signature(cam_info) if cam_info is not None else None,
         )
         self.scene_object_matrices[obj_uuid] = tuple(payload["matrix_world"])

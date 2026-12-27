@@ -30,6 +30,7 @@ class RenderGeometrySyncer:
     def clear_caches(self) -> None:
         self.mesh_topologies.clear()
         self.mesh_scratch.clear()
+        self.mesh_mat_hashes.clear()
         self.mesh_payload_hashes.clear()
         self.sculpt_payload_hashes.clear()
 
@@ -81,19 +82,26 @@ class RenderGeometrySyncer:
         vertices_only: bool = False,
         owner_obj=None,
         check_unchanged: bool = False,
+        sculpt_dedup: bool = False,
         record_hash: bool = True,
     ):
         """Fill this mesh's mailbox block directly (zero-copy) and return (metadata, payload view).
 
-        When check_unchanged=True and a baseline payload hash exists, extraction runs into a
-        reusable staging buffer first; if topology, byte size, CRC32, and metadata all match,
-        (None, None) is returned without touching shared memory or emitting MESH_UPDATE.
+        Full mesh updates (``MESH_UPDATE``) and vertex-only fast-path updates
+        (``MESH_VERTICES_UPDATE``) use separate mailbox keys (``mesh_uuid`` vs
+        ``f"{mesh_uuid}:verts"``) so a vertex-only write can never supersede an
+        in-flight full topology update in the same seqlock sequence space.
+
+        When ``check_unchanged=True`` (or ``sculpt_dedup=True``), extraction runs into a
+        reusable staging buffer first so unchanged frames never advance the mailbox
+        seqlock sequence without emitting a matching control event.
         """
         topology = (
             len(evaluated_mesh.vertices),
             len(evaluated_mesh.loops),
             len(evaluated_mesh.polygons),
         )
+        mailbox_key = f"{mesh_uuid}:verts" if vertices_only else mesh_uuid
         if vertices_only:
             size = mesh_vertices_byte_size(evaluated_mesh)
             vertex_weights = None
@@ -101,36 +109,51 @@ class RenderGeometrySyncer:
             vertex_weights = extract_vertex_weights(evaluated_mesh, self._vertex_group_names(owner_obj))
             size = mesh_update_byte_size(evaluated_mesh, vertex_weights=vertex_weights)
 
-        if check_unchanged and not vertices_only and mesh_uuid in self.mesh_payload_hashes:
+        use_stage_check = (
+            (check_unchanged and not vertices_only and mesh_uuid in self.mesh_payload_hashes)
+            or sculpt_dedup
+        )
+        if use_stage_check:
             if len(self._diff_scratch_buf) < size:
                 self._diff_scratch_buf = bytearray(size)
             stage_view = memoryview(self._diff_scratch_buf)[:size]
-            metadata, payload = collect_mesh_update(
-                mesh_uuid,
-                evaluated_mesh,
-                target=stage_view,
-                scratch=self.mesh_scratch.setdefault(mesh_uuid, {}),
-                vertex_weights=vertex_weights,
-            )
-            payload_sig = (
-                topology,
-                size,
-                zlib.crc32(payload),
-                fast_value_signature(metadata),
-            )
-            if payload_sig == self.mesh_payload_hashes.get(mesh_uuid):
-                return None, None
-            handle = control.mailboxes.begin_write(mesh_uuid, size)
+            if vertices_only:
+                metadata, payload = collect_mesh_vertices_update(mesh_uuid, evaluated_mesh, target=stage_view)
+            else:
+                metadata, payload = collect_mesh_update(
+                    mesh_uuid,
+                    evaluated_mesh,
+                    target=stage_view,
+                    scratch=self.mesh_scratch.setdefault(mesh_uuid, {}),
+                    vertex_weights=vertex_weights,
+                )
+            crc = zlib.crc32(payload)
+            if sculpt_dedup and payload:
+                sculpt_sig = (topology, crc)
+                if self.sculpt_payload_hashes.get(mesh_uuid) == sculpt_sig:
+                    return None, None
+                self.sculpt_payload_hashes[mesh_uuid] = sculpt_sig
+            if check_unchanged and not vertices_only and mesh_uuid in self.mesh_payload_hashes:
+                payload_sig = (topology, size, crc, fast_value_signature(metadata))
+                if payload_sig == self.mesh_payload_hashes.get(mesh_uuid):
+                    return None, None
+            handle = control.mailboxes.begin_write(mailbox_key, size)
             try:
                 handle.view[:] = payload
             except BaseException:
                 handle.abort()
                 raise
             metadata["shared_memory"] = handle.commit()
-            self.mesh_payload_hashes[mesh_uuid] = payload_sig
+            if record_hash and not vertices_only:
+                self.mesh_payload_hashes[mesh_uuid] = (
+                    topology,
+                    size,
+                    crc,
+                    fast_value_signature(metadata),
+                )
             return metadata, payload
 
-        handle = control.mailboxes.begin_write(mesh_uuid, size)
+        handle = control.mailboxes.begin_write(mailbox_key, size)
         try:
             if vertices_only:
                 metadata, payload = collect_mesh_vertices_update(mesh_uuid, evaluated_mesh, target=handle.view)
@@ -163,7 +186,7 @@ class RenderGeometrySyncer:
         try:
             from array import array
 
-            mat_ids = array("i", [0]) * poly_count
+            mat_ids = array("I", [0]) * poly_count
             mesh.polygons.foreach_get("material_index", mat_ids)
             return zlib.crc32(mat_ids.tobytes())
         except Exception:
@@ -212,6 +235,8 @@ class RenderGeometrySyncer:
         payload = None
         topology = None
 
+        sculpt_dedup = in_sculpt_mode or mode_category == "PAINT"
+
         if use_original_mesh:
             source_mesh = obj.data
             topology = (
@@ -220,9 +245,13 @@ class RenderGeometrySyncer:
                 len(source_mesh.polygons),
             )
             if topology == self.mesh_topologies.get(mesh_uuid):
-                metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh, vertices_only=True)
+                metadata, payload = self.collect_mesh_payload(
+                    control, mesh_uuid, source_mesh, vertices_only=True, sculpt_dedup=sculpt_dedup
+                )
             else:
-                metadata, payload = self.collect_mesh_payload(control, mesh_uuid, source_mesh, owner_obj=obj)
+                metadata, payload = self.collect_mesh_payload(
+                    control, mesh_uuid, source_mesh, owner_obj=obj, sculpt_dedup=sculpt_dedup
+                )
                 self.mesh_topologies[mesh_uuid] = topology
         else:
             cached_topology = self.mesh_topologies.get(mesh_uuid)
@@ -263,13 +292,13 @@ class RenderGeometrySyncer:
                     )
                     if try_light_mesh and topology == cached_topology and not mat_assign_changed:
                         metadata, payload = self.collect_mesh_payload(
-                            control, mesh_uuid, evaluated_mesh, vertices_only=True
+                            control, mesh_uuid, evaluated_mesh, vertices_only=True, sculpt_dedup=sculpt_dedup
                         )
                     elif try_light_mesh:
                         need_full_mesh = True
                     else:
                         metadata, payload = self.collect_mesh_payload(
-                            control, mesh_uuid, evaluated_mesh, owner_obj=obj
+                            control, mesh_uuid, evaluated_mesh, owner_obj=obj, sculpt_dedup=sculpt_dedup
                         )
                         self.mesh_topologies[mesh_uuid] = topology
                         if mat_hash is not None:
@@ -293,7 +322,7 @@ class RenderGeometrySyncer:
                             len(evaluated_mesh.polygons),
                         )
                         metadata, payload = self.collect_mesh_payload(
-                            control, mesh_uuid, evaluated_mesh, owner_obj=obj
+                            control, mesh_uuid, evaluated_mesh, owner_obj=obj, sculpt_dedup=sculpt_dedup
                         )
                         self.mesh_topologies[mesh_uuid] = topology
                         if mode_category == "EDIT" and len(obj.material_slots) > 1:
@@ -304,11 +333,8 @@ class RenderGeometrySyncer:
         if empty_mesh:
             return "empty", None, None
 
-        if (in_sculpt_mode or mode_category == "PAINT") and payload:
-            payload_sig = (topology, zlib.crc32(payload))
-            if self.sculpt_payload_hashes.get(mesh_uuid) == payload_sig:
-                return "unchanged", None, None
-            self.sculpt_payload_hashes[mesh_uuid] = payload_sig
+        if metadata is None:
+            return "unchanged", None, None
 
         return "ok", metadata, payload
 
@@ -390,5 +416,7 @@ class RenderGeometrySyncer:
         for mesh_uuid in stale_meshes:
             self.mesh_topologies.pop(mesh_uuid, None)
             self.mesh_scratch.pop(mesh_uuid, None)
+            self.mesh_mat_hashes.pop(mesh_uuid, None)
             self.mesh_payload_hashes.pop(mesh_uuid, None)
+            self.sculpt_payload_hashes.pop(mesh_uuid, None)
             control.publish({"event": "MESH_DELETE", "mesh_uuid": mesh_uuid})

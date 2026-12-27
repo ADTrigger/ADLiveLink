@@ -5,9 +5,13 @@ import bpy
 from . import panel
 from .app_bus import (
     get_connected_clients,
+    list_plugin_descriptors,
     on_client_event,
     publish,
+    publish_binary,
+    register_plugin_descriptor,
     subscribe,
+    unregister_plugin_descriptor,
     unsubscribe,
 )
 from .config import __addon_name__
@@ -18,11 +22,15 @@ __all__ = [
     "ADLiveLinkPreferences",
     "bl_info",
     "get_connected_clients",
+    "list_plugin_descriptors",
     "on_client_event",
     "publish",
+    "publish_binary",
     "register",
+    "register_plugin_descriptor",
     "runtime",
     "subscribe",
+    "unregister_plugin_descriptor",
     "unsubscribe",
 ]
 

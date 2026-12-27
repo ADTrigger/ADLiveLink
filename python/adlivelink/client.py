@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import mmap
 from multiprocessing import shared_memory
@@ -176,17 +177,20 @@ class LiveLinkClient:
         self._write_shm: shared_memory.SharedMemory | None = None
         self._write_shm_size = 0
         self._write_shm_offset = 0
+        self._write_ring_inflight: dict[str, tuple[int, int, float]] = {}
         self._write_blobs_lock = threading.Lock()
         self._write_blobs: dict[str, tuple[shared_memory.SharedMemory, float]] = {}
         self._update_event = threading.Event()
         self._ready_event = threading.Event()
         self._running = False
         self._connected = False
+        self._has_snapshot_data = False
         self._thread: threading.Thread | None = None
         self._shm: mmap.mmap | None = None
         self._shm_name = ""
         self._shm_size = 0
-        self._mailbox_maps: dict[str, tuple[mmap.mmap, int]] = {}
+        self._mailbox_maps: OrderedDict[str, tuple[mmap.mmap, int]] = OrderedDict()
+        self._mesh_mailbox_names: dict[str, set[str]] = {}
         self._last_torn_recovery = 0.0
         self._active_session: SessionInfo | None = None
         self._switch_delta = 0
@@ -227,17 +231,26 @@ class LiveLinkClient:
     def start(self) -> None:
         if self._running:
             return
+        if self._thread is not None and self._thread.is_alive():
+            return
         self._running = True
         self._thread = threading.Thread(target=self._receive_loop, name="adlivelink-client", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
-        if not self._running:
-            return
+        was_running = self._running
         self._running = False
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        thread = self._thread
+        if thread is not None:
+            if thread is threading.current_thread():
+                # Invoked from inside a callback on the receive thread: signal exit and
+                # let _receive_loop finish cleanly instead of raising RuntimeError on self-join.
+                return
+            thread.join(timeout=2.0)
+            if not thread.is_alive():
+                self._thread = None
+        if not was_running and thread is None:
+            return
         self._close_shm()
         self._close_mailboxes()
         self._close_write_shm()
@@ -272,15 +285,41 @@ class LiveLinkClient:
         """
         topic_set = _normalize_topics(topics)
         sorted_topics = sorted(topic_set)
+        need_snapshot = False
         with self._lock:
+            prev_topics = self._subscribed_topic_set
             self._subscribed_topic_set = topic_set
             self._subscriptions = sorted_topics
             if self._auto_request_snapshot_override is None:
                 self._auto_request_snapshot = bool(topic_set & SCENE_TOPICS)
+            if prev_topics is not None:
+                added_scene = (topic_set - prev_topics) & SCENE_TOPICS
+                if added_scene and self._connected:
+                    need_snapshot = True
+            if TOPIC_RENDER_GEOMETRY not in topic_set:
+                self._scene.meshes.clear()
+            if TOPIC_RENDER_INSTANCES not in topic_set:
+                self._scene.instances.clear()
+                self._scene.materials.clear()
+                self._scene.images.clear()
+                self._scene.lights.clear()
+                self._scene.armatures.clear()
+                self._scene.scene_objects.clear()
+                self._scene.modifiers.clear()
+            if TOPIC_VIEWPORT not in topic_set:
+                self._scene.view = None
+            if TOPIC_UI_CONTEXT not in topic_set:
+                self._scene.ui_context = None
+            if TOPIC_SCENE_META not in topic_set:
+                self._scene.world = None
+                self._scene.scene_info = None
         cmd: dict[str, Any] = {"event": "SET_SUBSCRIPTIONS", "topics": sorted_topics}
         if request_id is not None:
             cmd["request_id"] = str(request_id)
-        return self._send_command(cmd)
+        sent = self._send_command(cmd)
+        if sent and need_snapshot:
+            self.request_snapshot()
+        return sent
 
     def wait_for_ready(self, timeout: float = 5.0) -> bool:
         """Block until the client has connected and completed the READY handshake."""
@@ -302,25 +341,24 @@ class LiveLinkClient:
                 return False
 
     def _ensure_write_shm(self, min_size: int) -> shared_memory.SharedMemory:
+        """Return the client write ring; caller must hold ``_send_lock``."""
         target_size = max(WRITE_SHARED_MEMORY_SIZE, int(min_size))
         if self._write_shm is not None and self._write_shm_size >= target_size:
             return self._write_shm
-        self._close_write_shm()
+        self._close_write_ring_locked()
         name = f"ad-live-link-in-{os.getpid()}-{uuid4().hex[:12]}"
         self._write_shm = shared_memory.SharedMemory(name=name, create=True, size=target_size)
         self._write_shm_size = target_size
         self._write_shm_offset = 0
         return self._write_shm
 
-    def _close_write_shm(self) -> None:
-        with self._write_blobs_lock:
-            rids = list(self._write_blobs)
-        for rid in rids:
-            self._release_write_blob(rid)
+    def _close_write_ring_locked(self) -> None:
+        """Close the write ring; caller must hold ``_send_lock``."""
+        self._write_ring_inflight.clear()
         if self._write_shm is not None:
             try:
                 self._write_shm.close()
-            except OSError:
+            except (OSError, BufferError, ValueError):
                 pass
             try:
                 self._write_shm.unlink()
@@ -329,6 +367,14 @@ class LiveLinkClient:
             self._write_shm = None
             self._write_shm_size = 0
             self._write_shm_offset = 0
+
+    def _close_write_shm(self) -> None:
+        with self._write_blobs_lock:
+            rids = list(self._write_blobs)
+        for rid in rids:
+            self._release_write_blob(rid)
+        with self._send_lock:
+            self._close_write_ring_locked()
 
     def write_material(
         self,
@@ -487,12 +533,16 @@ class LiveLinkClient:
     ) -> bool:
         """Read any RNA/ID property; the value comes back in WriteAck.result."""
 
-        cmd: dict[str, Any] = {"event": "READ_RNA_PROPERTY", "target_type": target_type,
-                               "uuid": uuid, "data_path": data_path}
+        rid = str(request_id) if request_id is not None else str(uuid4())
+        cmd: dict[str, Any] = {
+            "event": "READ_RNA_PROPERTY",
+            "target_type": target_type,
+            "uuid": uuid,
+            "data_path": data_path,
+            "request_id": rid,
+        }
         if target_name is not None:
             cmd["target_name"] = target_name
-        if request_id is not None:
-            cmd["request_id"] = str(request_id)
         return self._send_command(cmd)
 
     def read_image_pixels(
@@ -613,12 +663,15 @@ class LiveLinkClient:
             pass
 
     def _release_write_blob(self, request_id) -> None:
-        """Unlink a one-off write-back block once Blender acknowledged (or abandoned) it."""
+        """Unlink a one-off write-back block and release any ring reservation once acknowledged."""
 
         if not request_id:
             return
+        rid = str(request_id)
+        with self._send_lock:
+            self._write_ring_inflight.pop(rid, None)
         with self._write_blobs_lock:
-            entry = self._write_blobs.pop(str(request_id), None)
+            entry = self._write_blobs.pop(rid, None)
         if entry is not None:
             self._close_blob(entry[0])
 
@@ -633,48 +686,69 @@ class LiveLinkClient:
         for blob in expired:
             self._close_blob(blob)
 
+    def _stage_one_off_blob(self, command: dict[str, Any], request_id: str, raw: bytes) -> None:
+        size = len(raw)
+        self._reap_write_blobs()
+        blob_name = f"ad-live-link-in-{os.getpid()}-b-{uuid4().hex}"
+        blob = shared_memory.SharedMemory(name=blob_name, create=True, size=size)
+        blob.buf[:size] = raw
+        with self._write_blobs_lock:
+            prev = self._write_blobs.pop(request_id, None)
+            self._write_blobs[request_id] = (blob, time.monotonic() + WRITE_BLOB_RETAIN_TIMEOUT)
+        if prev is not None:
+            self._close_blob(prev[0])
+        command["shared_memory"] = {
+            "name": blob.name,
+            "offset": 0,
+            "size": size,
+            "total_size": size,
+        }
+
     def _stage_payload(self, command: dict[str, Any], raw: bytes) -> None:
         """Attach a shared-memory descriptor to a write-back command.
 
         Large payloads get a dedicated block that lives until ``WRITE_ACK`` arrives, so a
-        ring wrap or a reallocation can never overwrite them. Small payloads keep using
-        the ring; the add-on copies those out as soon as the command is deferred.
+        ring wrap or a reallocation can never overwrite them. Small payloads use the ring
+        with unacknowledged-range protection and fall back to a dedicated block if the
+        target ring region is still in-flight.
         """
 
         request_id = str(command.get("request_id") or uuid4().hex)
         command["request_id"] = request_id
         size = len(raw)
         if size >= LARGE_WRITE_THRESHOLD:
-            self._reap_write_blobs()
-            blob_name = f"ad-live-link-in-{os.getpid()}-b-{uuid4().hex}"
-            blob = shared_memory.SharedMemory(name=blob_name, create=True, size=size)
-            blob.buf[:size] = raw
-            with self._write_blobs_lock:
-                prev = self._write_blobs.pop(request_id, None)
-                self._write_blobs[request_id] = (blob, time.monotonic() + WRITE_BLOB_RETAIN_TIMEOUT)
-            if prev is not None:
-                self._close_blob(prev[0])
-            command["shared_memory"] = {
-                "name": blob.name,
-                "offset": 0,
-                "size": size,
-                "total_size": size,
-            }
+            self._stage_one_off_blob(command, request_id, raw)
             return
+        fallback_blob = False
         with self._send_lock:
             shm = self._ensure_write_shm(size)
             aligned = (size + 15) & ~15
-            if self._write_shm_offset + aligned > self._write_shm_size:
-                self._write_shm_offset = 0
+            now = time.monotonic()
+            expired_rids = [rid for rid, (_s, _e, dl) in self._write_ring_inflight.items() if dl <= now]
+            for rid in expired_rids:
+                self._write_ring_inflight.pop(rid, None)
             offset = self._write_shm_offset
-            self._write_shm_offset = offset + aligned
-            shm.buf[offset:offset + size] = raw
-            command["shared_memory"] = {
-                "name": shm.name,
-                "offset": offset,
-                "size": size,
-                "total_size": self._write_shm_size,
-            }
+            if offset + aligned > self._write_shm_size:
+                offset = 0
+            end = offset + aligned
+            overlaps = any(
+                not (end <= s or offset >= e)
+                for s, e, _dl in self._write_ring_inflight.values()
+            )
+            if overlaps:
+                fallback_blob = True
+            else:
+                self._write_shm_offset = end
+                shm.buf[offset:offset + size] = raw
+                self._write_ring_inflight[request_id] = (offset, end, now + WRITE_BLOB_RETAIN_TIMEOUT)
+                command["shared_memory"] = {
+                    "name": shm.name,
+                    "offset": offset,
+                    "size": size,
+                    "total_size": self._write_shm_size,
+                }
+        if fallback_blob:
+            self._stage_one_off_blob(command, request_id, raw)
 
     def _send_staged(self, command: dict[str, Any]) -> bool:
         if self._send_command(command):
@@ -1166,17 +1240,17 @@ class LiveLinkClient:
         )
 
     def wait_for_snapshot(self, timeout: float = 5.0) -> bool:
-        """Block until at least one scene update arrives after connection."""
+        """Block until READY completes and at least one post-handshake scene update arrives."""
 
         deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
             with self._lock:
-                if self._connected and self._scene.revision > 0:
+                if self._connected and self._ready_event.is_set() and self._has_snapshot_data:
                     return True
             self._update_event.wait(timeout=0.05)
             self._update_event.clear()
         with self._lock:
-            return self._connected and self._scene.revision > 0
+            return self._connected and self._ready_event.is_set() and self._has_snapshot_data
 
     def snapshot(self) -> SceneSnapshot:
         """Return a shallow thread-safe snapshot of the current scene.
@@ -1229,8 +1303,14 @@ class LiveLinkClient:
 
     def _notify(self, rev: int) -> None:
         self._update_event.set()
-        if self._on_update is not None:
-            self._on_update(rev)
+        cb = self._on_update
+        if cb is not None:
+            try:
+                cb(rev)
+            except Exception:
+                import traceback
+
+                traceback.print_exc()
 
     def _request_slice_recovery(self) -> None:
         """Ask for a fresh snapshot when a payload slice could not be read intact."""
@@ -1241,15 +1321,16 @@ class LiveLinkClient:
             self.request_snapshot()
 
     def _mailbox_view(self, name: str, total_size: int) -> mmap.mmap | None:
-        """Map (and cache) a per-mesh mailbox block; mappings are reused across updates."""
+        """Map (and LRU-cache) a per-mesh mailbox block; mappings are reused across updates."""
 
         entry = self._mailbox_maps.get(name)
         if entry is not None and entry[1] >= total_size:
+            self._mailbox_maps.move_to_end(name)
             return entry[0]
         if entry is not None:
             try:
                 entry[0].close()
-            except OSError:
+            except (OSError, BufferError, ValueError):
                 pass
             self._mailbox_maps.pop(name, None)
         try:
@@ -1258,21 +1339,33 @@ class LiveLinkClient:
             return None
         self._mailbox_maps[name] = (view, total_size)
         while len(self._mailbox_maps) > 128:
-            oldest_name = next(iter(self._mailbox_maps))
-            oldest, _size = self._mailbox_maps.pop(oldest_name)
+            _oldest_name, (oldest, _size) = self._mailbox_maps.popitem(last=False)
             try:
                 oldest.close()
-            except OSError:
+            except (OSError, BufferError, ValueError):
                 pass
         return view
+
+    def _release_mesh_mailboxes(self, mesh_uuid: str) -> None:
+        names = self._mesh_mailbox_names.pop(mesh_uuid, None)
+        if not names:
+            return
+        for name in names:
+            entry = self._mailbox_maps.pop(name, None)
+            if entry is not None:
+                try:
+                    entry[0].close()
+                except (OSError, BufferError, ValueError):
+                    pass
 
     def _close_mailboxes(self) -> None:
         for view, _size in self._mailbox_maps.values():
             try:
                 view.close()
-            except OSError:
+            except (OSError, BufferError, ValueError):
                 pass
         self._mailbox_maps.clear()
+        self._mesh_mailbox_names.clear()
 
     def _read_mailbox_slice(self, shm_info: dict, size: int) -> bytes | None:
         """Read one revision of a per-mesh mailbox block through its seqlock.
@@ -1295,20 +1388,29 @@ class LiveLinkClient:
             try:
                 seq, payload_size = struct.unpack_from("<QQ", view, 0)
             except (struct.error, ValueError):
+                self._request_slice_recovery()
                 return None
             payload_size = int(payload_size)
             if seq & 1:
                 time.sleep(0.001)
                 continue
-            if seq > revision or (revision and seq < revision):
-                return None  # superseded or not the revision described by this message
-            if payload_size > len(view) - offset:
+            if seq == 0:
+                self._request_slice_recovery()
                 return None
-            data = bytes(memoryview(view)[offset:offset + payload_size])
+            if seq > revision:
+                return None  # superseded by a newer revision of the same mailbox key
+            if revision and seq < revision:
+                self._request_slice_recovery()
+                return None
+            if payload_size > len(view) - offset or (size > 0 and payload_size < size):
+                self._request_slice_recovery()
+                return None
+            data = bytearray(memoryview(view)[offset:offset + payload_size])
             seq_after = struct.unpack_from("<Q", view, 0)[0]
             if seq_after == seq:
                 return data
             time.sleep(0.001)
+        self._request_slice_recovery()
         return None
 
     def _read_shm_slice(self, shm_info: dict, size: int) -> bytes | None:
@@ -1378,6 +1480,9 @@ class LiveLinkClient:
         raw_bytes = self._read_shm_slice(shm_info, size)
         if raw_bytes is None:
             return 0
+        shm_name = str(shm_info.get("name") or "")
+        if shm_name and shm_info.get("mailbox"):
+            self._mesh_mailbox_names.setdefault(mesh_uuid, set()).add(shm_name)
         raw = memoryview(raw_bytes)
 
         vc = int(mesh_info.get("vertex_count", 0))
@@ -1422,20 +1527,20 @@ class LiveLinkClient:
         normal_rows = ic if per_corner_normals else vc
 
         pos = 0
-        positions = np.frombuffer(raw[pos:pos + vc * 12], dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
+        positions = np.frombuffer(raw[pos:pos + vc * 12], dtype=np.float32).reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
         pos += co_b
         if normal_rows and no_b >= normal_rows * 12:
-            normals = np.frombuffer(raw[pos:pos + normal_rows * 12], dtype=np.float32).copy().reshape(normal_rows, 3)
+            normals = np.frombuffer(raw[pos:pos + normal_rows * 12], dtype=np.float32).reshape(normal_rows, 3)
         else:
             normals = np.empty((0, 3), dtype=np.float32)
         pos += no_b
-        indices = np.frombuffer(raw[pos:pos + tc * 12], dtype=np.uint32).copy().reshape(tc, 3) if tc else np.empty((0, 3), dtype=np.uint32)
+        indices = np.frombuffer(raw[pos:pos + tc * 12], dtype=np.uint32).reshape(tc, 3) if tc else np.empty((0, 3), dtype=np.uint32)
         pos += id_b
-        mat_indices = np.frombuffer(raw[pos:pos + tc * 4], dtype=np.int32).copy() if (tc and mi_b) else np.empty((0,), dtype=np.int32)
+        mat_indices = np.frombuffer(raw[pos:pos + tc * 4], dtype=np.int32) if (tc and mi_b) else np.empty((0,), dtype=np.int32)
         pos += mi_b
-        uvs = np.frombuffer(raw[pos:pos + lc * 8], dtype=np.float32).copy().reshape(lc, 2) if (has_uv and lc and uv_b) else None
+        uvs = np.frombuffer(raw[pos:pos + lc * 8], dtype=np.float32).reshape(lc, 2) if (has_uv and lc and uv_b) else None
         pos += uv_b
-        tri_loops = np.frombuffer(raw[pos:pos + tc * 12], dtype=np.uint32).copy().reshape(tc, 3) if (tc and tl_b) else None
+        tri_loops = np.frombuffer(raw[pos:pos + tc * 12], dtype=np.uint32).reshape(tc, 3) if (tc and tl_b) else None
         pos += tl_b
 
         # Section 7: extra UV layers (non-active layers in uv_layers order)
@@ -1456,7 +1561,7 @@ class LiveLinkClient:
                     active_used = True
                     uv_layers_dict[lname] = uvs
                 elif ex_pos + layer_bytes <= ex_end:
-                    uv_layers_dict[lname] = np.frombuffer(raw[ex_pos:ex_pos + layer_bytes], dtype=np.float32).copy().reshape(lc, 2)
+                    uv_layers_dict[lname] = np.frombuffer(raw[ex_pos:ex_pos + layer_bytes], dtype=np.float32).reshape(lc, 2)
                     ex_pos += layer_bytes
         elif uvs is not None and active_uv_layer:
             uv_layers_dict[active_uv_layer] = uvs
@@ -1481,7 +1586,7 @@ class LiveLinkClient:
                 if abyte < 0 or c_pos + abyte > c_end:
                     break
                 if count > 0 and abyte >= needed:
-                    vals = np.frombuffer(raw[c_pos:c_pos + needed], dtype=np.float32).copy().reshape(count, 4)
+                    vals = np.frombuffer(raw[c_pos:c_pos + needed], dtype=np.float32).reshape(count, 4)
                     color_attrs_dict[cname] = ColorAttributeData(
                         name=cname,
                         domain=domain,
@@ -1501,9 +1606,9 @@ class LiveLinkClient:
             w_b = vw_count * 4
             gi_b = vw_count * 2
             if off_b + w_b + gi_b <= vw_b:
-                vw_offsets = np.frombuffer(raw[pos:pos + off_b], dtype=np.uint32).copy()
-                vw_weights = np.frombuffer(raw[pos + off_b:pos + off_b + w_b], dtype=np.float32).copy()
-                vw_indices = np.frombuffer(raw[pos + off_b + w_b:pos + off_b + w_b + gi_b], dtype=np.uint16).copy()
+                vw_offsets = np.frombuffer(raw[pos:pos + off_b], dtype=np.uint32)
+                vw_weights = np.frombuffer(raw[pos + off_b:pos + off_b + w_b], dtype=np.float32)
+                vw_indices = np.frombuffer(raw[pos + off_b + w_b:pos + off_b + w_b + gi_b], dtype=np.uint16)
                 vertex_weights = VertexGroupWeights(
                     group_names=vg_names,
                     offsets=vw_offsets,
@@ -1553,16 +1658,24 @@ class LiveLinkClient:
         raw_bytes = self._read_shm_slice(shm_info, co_b)
         if raw_bytes is None or (vc and len(raw_bytes) < vc * 12):
             return 0
-        positions = np.frombuffer(raw_bytes[:vc * 12], dtype=np.float32).copy().reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
+        shm_name = str(shm_info.get("name") or "")
+        if shm_name and shm_info.get("mailbox"):
+            self._mesh_mailbox_names.setdefault(mesh_uuid, set()).add(shm_name)
+        positions = np.frombuffer(memoryview(raw_bytes)[:vc * 12], dtype=np.float32).reshape(vc, 3) if vc else np.empty((0, 3), dtype=np.float32)
 
+        need_recovery = False
         with self._lock:
             mesh = self._scene.meshes.get(mesh_uuid)
-            if mesh is None:
-                return 0
-            mesh.positions = positions
-            mesh.vertex_revision += 1
-            self._scene.revision += 1
-            rev = self._scene.revision
+            if mesh is None or mesh.positions.shape[0] != vc:
+                need_recovery = True
+                rev = 0
+            else:
+                mesh.positions = positions
+                mesh.vertex_revision += 1
+                self._scene.revision += 1
+                rev = self._scene.revision
+        if need_recovery:
+            self._request_slice_recovery()
         return rev
 
     def _apply_message(self, msg: dict, sock: socket.socket) -> int:
@@ -1584,12 +1697,13 @@ class LiveLinkClient:
                 self._send_command({"event": "REQUEST_SNAPSHOT"})
             self._ready_event.set()
             return 0
-        if event in _EVENT_TOPIC:
-            topic_set = self._subscribed_topic_set
-            if topic_set is not None and _EVENT_TOPIC[event] not in topic_set:
-                return 0
         if event == "SCENE_LOADED":
+            topic_set = self._subscribed_topic_set
+            if topic_set is not None and not (topic_set & SCENE_TOPICS):
+                return 0
+            self._close_mailboxes()
             with self._lock:
+                self._has_snapshot_data = False
                 self._scene = SceneSnapshot(
                     protocol_version=self._scene.protocol_version,
                     capabilities=self._scene.capabilities,
@@ -1597,6 +1711,10 @@ class LiveLinkClient:
                 )
                 rev = self._scene.revision
             return rev
+        if event in _EVENT_TOPIC:
+            topic_set = self._subscribed_topic_set
+            if topic_set is not None and _EVENT_TOPIC[event] not in topic_set:
+                return 0
         if event == "WRITE_ACK":
             ack = WriteAck(
                 command=str(msg.get("command", "")),
@@ -1614,8 +1732,14 @@ class LiveLinkClient:
                     while len(self._acks) > 1024:
                         self._acks.pop(next(iter(self._acks)))
                     self._ack_cond.notify_all()
-            if self._on_write_ack is not None:
-                self._on_write_ack(ack)
+            cb = self._on_write_ack
+            if cb is not None:
+                try:
+                    cb(ack)
+                except Exception:
+                    import traceback
+
+                    traceback.print_exc()
             return 0
         if event == "APP_MESSAGE":
             channel = str(msg.get("channel", ""))
@@ -1632,14 +1756,20 @@ class LiveLinkClient:
                     return 0
             else:
                 payload = msg.get("payload")
-            if self._on_app_message is not None:
-                self._on_app_message(
-                    AppMessage(
-                        channel=channel,
-                        payload=payload,
-                        request_id=str(rid) if rid is not None else None,
+            cb = self._on_app_message
+            if cb is not None:
+                try:
+                    cb(
+                        AppMessage(
+                            channel=channel,
+                            payload=payload,
+                            request_id=str(rid) if rid is not None else None,
+                        )
                     )
-                )
+                except Exception:
+                    import traceback
+
+                    traceback.print_exc()
             return 0
         if event == "MESH_UPDATE":
             return self._apply_mesh_update(msg)
@@ -1672,6 +1802,8 @@ class LiveLinkClient:
                     name=msg.get("name", ""),
                     object_type=msg.get("object_type", "MESH"),
                     is_instance=bool(msg.get("is_instance", False)),
+                    visible_viewport=bool(msg.get("visible_viewport", True)),
+                    visible_render=bool(msg.get("visible_render", True)),
                     material_uuids=list(msg.get("material_uuids") or []),
                     matrix_world=_to_mat4(msg["matrix_world"]),
                 )
@@ -1722,7 +1854,9 @@ class LiveLinkClient:
                 self._scene.revision += 1
                 rev = self._scene.revision
             elif event == "MESH_DELETE":
-                self._scene.meshes.pop(msg["mesh_uuid"], None)
+                mesh_uuid = msg["mesh_uuid"]
+                self._scene.meshes.pop(mesh_uuid, None)
+                self._release_mesh_mailboxes(mesh_uuid)
                 self._scene.revision += 1
                 rev = self._scene.revision
             elif event == "MATERIAL_UPDATE":
@@ -1844,7 +1978,10 @@ class LiveLinkClient:
             elif event == "LIGHT_UPDATE":
                 oid = msg["object_uuid"]
                 col = msg.get("color") or [1.0, 1.0, 1.0]
-                known = {"event", "object_uuid", "data_uuid", "name", "light_type", "color", "energy", "matrix_world"}
+                known = {
+                    "event", "object_uuid", "data_uuid", "name", "light_type",
+                    "color", "energy", "visible_viewport", "visible_render", "matrix_world",
+                }
                 extra = {k: v for k, v in msg.items() if k not in known}
                 self._scene.lights[oid] = LightData(
                     object_uuid=oid,
@@ -1853,6 +1990,8 @@ class LiveLinkClient:
                     light_type=msg.get("light_type", "POINT"),
                     color=(float(col[0]), float(col[1]), float(col[2])),
                     energy=float(msg.get("energy", 0.0)),
+                    visible_viewport=bool(msg.get("visible_viewport", True)),
+                    visible_render=bool(msg.get("visible_render", True)),
                     matrix_world=_to_mat4(msg["matrix_world"]),
                     extra=extra,
                 )
@@ -2041,6 +2180,9 @@ class LiveLinkClient:
                             continue
                         if rev > latest_rev:
                             latest_rev = rev
+                            if msg.get("event") != "SCENE_LOADED":
+                                with self._lock:
+                                    self._has_snapshot_data = True
                     if latest_rev:
                         self._notify(latest_rev)
                     if oversized:
@@ -2056,6 +2198,7 @@ class LiveLinkClient:
                 self._close_mailboxes()
                 sock.close()
                 with self._lock:
+                    self._has_snapshot_data = False
                     self._scene = SceneSnapshot(
                         protocol_version=self._scene.protocol_version,
                         revision=self._scene.revision + 1,
@@ -2065,3 +2208,4 @@ class LiveLinkClient:
                 if not switching:
                     preferred_pid = 0
                     time.sleep(0.2)
+        self._close_write_shm()

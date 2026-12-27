@@ -20,24 +20,38 @@ _registered_atexit = False
 _started_at = 0.0
 
 
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _OpenProcess = _kernel32.OpenProcess
+    _OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _OpenProcess.restype = wintypes.HANDLE
+    _GetExitCodeProcess = _kernel32.GetExitCodeProcess
+    _GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _GetExitCodeProcess.restype = wintypes.BOOL
+    _CloseHandle = _kernel32.CloseHandle
+    _CloseHandle.argtypes = [wintypes.HANDLE]
+    _CloseHandle.restype = wintypes.BOOL
+
+
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if pid == os.getpid():
         return True
     if sys.platform == "win32":
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        handle = _OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             # Error 5 (ACCESS_DENIED) means process exists but belongs to another privilege level.
-            return ctypes.GetLastError() == 5
+            return ctypes.get_last_error() == 5
         try:
-            exit_code = ctypes.c_ulong()
-            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            exit_code = wintypes.DWORD()
+            if _GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return exit_code.value == _STILL_ACTIVE
             return False
         finally:
-            kernel32.CloseHandle(handle)
+            _CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True

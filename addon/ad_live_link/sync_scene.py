@@ -37,12 +37,19 @@ class SceneMetaSyncer:
 
     @staticmethod
     def world_signature(payload: dict) -> tuple:
+        cam_bg = payload.get("camera_bg_color")
         return (
             payload["world_uuid"],
             payload["name"],
             tuple(payload["color"]),
             payload["strength"],
             payload["environment_texture"],
+            payload.get("environment_image_uuid"),
+            payload.get("environment_projection"),
+            tuple(payload.get("environment_rotation") or (0.0, 0.0, 0.0)),
+            tuple(payload.get("environment_scale") or (1.0, 1.0, 1.0)),
+            tuple(cam_bg) if cam_bg is not None else None,
+            payload.get("camera_bg_strength"),
         )
 
     @staticmethod
@@ -73,6 +80,9 @@ class SceneMetaSyncer:
             payload["look"],
             payload["exposure"],
             payload["gamma"],
+            payload.get("use_motion_blur", False),
+            payload.get("motion_blur_shutter", 0.5),
+            payload.get("motion_blur_position", "CENTER"),
             custom_sig,
         )
 

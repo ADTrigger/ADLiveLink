@@ -3,16 +3,54 @@
 from __future__ import annotations
 
 from collections import deque
+import ctypes
 import json
 import mmap
 import queue
 import selectors
 import socket
 import struct
+import sys
 import threading
 import time
 from multiprocessing import shared_memory
 from typing import Iterable
+
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _FILE_MAP_READ = 0x0004
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _OpenFileMappingW = _kernel32.OpenFileMappingW
+    _OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    _OpenFileMappingW.restype = wintypes.HANDLE
+    _CloseHandle = _kernel32.CloseHandle
+    _CloseHandle.argtypes = [wintypes.HANDLE]
+    _CloseHandle.restype = wintypes.BOOL
+
+
+def open_existing_readonly_shm(name: str, target_size: int) -> mmap.mmap:
+    """Open an already-existing named shared memory section read-only.
+
+    On Windows, ``mmap.mmap(-1, size, tagname=name)`` calls ``CreateFileMapping``,
+    which silently creates a brand-new all-zero section if the client already closed
+    and destroyed the original block. Opening with ``OpenFileMappingW`` first ensures
+    missing/expired blocks fail loudly with ``FileNotFoundError`` instead of yielding
+    all-zero payload bytes.
+    """
+    if not name or target_size <= 0:
+        raise ValueError(f"Invalid shared memory descriptor: name={name!r}, size={target_size}")
+    if sys.platform == "win32":
+        handle = _OpenFileMappingW(_FILE_MAP_READ, False, name)
+        if not handle:
+            err = ctypes.get_last_error()
+            raise FileNotFoundError(f"Shared memory section not found: {name} (winerr={err})")
+        try:
+            return mmap.mmap(-1, target_size, tagname=name, access=mmap.ACCESS_READ)
+        finally:
+            _CloseHandle(handle)
+    return mmap.mmap(-1, target_size, tagname=name, access=mmap.ACCESS_READ)
 
 # Mesh payloads always travel in a per-mesh mailbox block protected by a seqlock, so
 # a snapshot can never overwrite itself and a slow reader retries the latest revision
@@ -54,6 +92,7 @@ TOPIC_RENDER_INSTANCES = "render_instances"
 TOPIC_RENDER_GEOMETRY = "render_geometry"
 TOPIC_VIEWPORT = "viewport"
 TOPIC_UI_CONTEXT = "ui_context"
+TOPIC_NATIVE_SHADER_TREES = "native_shader_trees"
 TOPIC_ALL = "all"
 
 ALL_TOPICS: frozenset[str] = frozenset(
@@ -67,6 +106,9 @@ ALL_TOPICS: frozenset[str] = frozenset(
     }
 )
 
+OPT_IN_TOPICS: frozenset[str] = frozenset({TOPIC_NATIVE_SHADER_TREES})
+VALID_TOPICS: frozenset[str] = ALL_TOPICS | OPT_IN_TOPICS
+
 SCENE_TOPICS: frozenset[str] = frozenset(
     {
         TOPIC_SCENE_META,
@@ -74,6 +116,7 @@ SCENE_TOPICS: frozenset[str] = frozenset(
         TOPIC_RENDER_GEOMETRY,
         TOPIC_VIEWPORT,
         TOPIC_UI_CONTEXT,
+        TOPIC_NATIVE_SHADER_TREES,
     }
 )
 
@@ -91,6 +134,7 @@ EVENT_TOPIC: dict[str, str] = {
     "SCENE_OBJECT_UPDATE": TOPIC_RENDER_INSTANCES,
     "MATERIAL_UPDATE": TOPIC_RENDER_INSTANCES,
     "MATERIAL_DELETE": TOPIC_RENDER_INSTANCES,
+    "MATERIAL_TREE_UPDATE": TOPIC_NATIVE_SHADER_TREES,
     "LIGHT_UPDATE": TOPIC_RENDER_INSTANCES,
     "LIGHT_DELETE": TOPIC_RENDER_INSTANCES,
     "ARMATURE_UPDATE": TOPIC_RENDER_INSTANCES,
@@ -116,14 +160,14 @@ def normalize_topics(topics: Iterable[str]) -> frozenset[str]:
             raise ValueError(f"topic name must be a string, got {type(item).__name__}")
         if item == TOPIC_ALL:
             result.update(ALL_TOPICS)
-        elif item in ALL_TOPICS:
+        elif item in VALID_TOPICS:
             result.add(item)
         else:
             unknown.append(item)
     if unknown:
         raise ValueError(
             f"Unknown subscription topic(s): {', '.join(sorted(set(unknown)))}. "
-            f"Valid topics: {', '.join(sorted(ALL_TOPICS | {TOPIC_ALL}))}"
+            f"Valid topics: {', '.join(sorted(VALID_TOPICS | {TOPIC_ALL}))}"
         )
     return frozenset(result)
 
@@ -148,11 +192,11 @@ class IncomingSharedMemoryCache:
                     return mapping
                 try:
                     mapping.close()
-                except OSError:
+                except (OSError, BufferError, ValueError):
                     pass
                 self._mappings.pop(name, None)
 
-            mapping = mmap.mmap(-1, target_size, tagname=name, access=mmap.ACCESS_READ)
+            mapping = open_existing_readonly_shm(name, target_size)
             self._mappings[name] = (mapping, target_size)
             if owner is not None:
                 self._owners.setdefault(owner, set()).add(name)
@@ -171,7 +215,7 @@ class IncomingSharedMemoryCache:
                 if entry is not None:
                     try:
                         entry[0].close()
-                    except OSError:
+                    except (OSError, BufferError, ValueError):
                         pass
 
     def close_all(self) -> None:
@@ -179,7 +223,7 @@ class IncomingSharedMemoryCache:
             for mapping, _size in self._mappings.values():
                 try:
                     mapping.close()
-                except OSError:
+                except (OSError, BufferError, ValueError):
                     pass
             self._mappings.clear()
             self._owners.clear()
@@ -276,7 +320,7 @@ class SharedMemoryMailboxStore:
     def _release_memory(self, memory: shared_memory.SharedMemory) -> None:
         try:
             memory.close()
-        except OSError:
+        except (OSError, BufferError, ValueError):
             pass
         try:
             memory.unlink()
@@ -455,8 +499,8 @@ class ControlChannel:
         self._client_version = 0
         self._next_client_id = 1
         self._messages: deque = deque()
-        self._coalesced_messages = {}
-        self._coalesced_pending = set()
+        self._coalesced_messages: dict[tuple, tuple[int, dict]] = {}
+        self._coalesce_seq = 0
         self._dropped_messages = 0
         self._last_publish_drop_log_time = 0.0
         self._commands = queue.Queue(maxsize=512)
@@ -527,14 +571,36 @@ class ControlChannel:
             self._last_publish_drop_log_time = now
         return should_log, dropped
 
+    def client_count(self) -> int:
+        with self._lock:
+            return len(self._clients)
+
     def _evict_non_critical_locked(self) -> str | None:
+        # First sweep superseded coalesced placeholders so we don't evict live events unnecessarily.
+        if self._messages:
+            compacted = deque()
+            evicted_stale = False
+            for queued in self._messages:
+                if isinstance(queued, tuple) and len(queued) == 2 and isinstance(queued[0], tuple):
+                    ckey, cseq = queued
+                    latest = self._coalesced_messages.get(ckey)
+                    if latest is None or latest[0] != cseq:
+                        evicted_stale = True
+                        continue
+                compacted.append(queued)
+            if evicted_stale:
+                self._messages = compacted
+                if len(self._messages) < MAX_PUBLISH_QUEUE_SIZE:
+                    return None
         for idx, queued in enumerate(self._messages):
-            if isinstance(queued, tuple):
-                queued_event = str(queued[0])
+            if isinstance(queued, tuple) and len(queued) == 2 and isinstance(queued[0], tuple):
+                ckey, cseq = queued
+                queued_event = str(ckey[0])
                 if queued_event not in CRITICAL_PUBLISH_EVENTS:
                     del self._messages[idx]
-                    self._coalesced_messages.pop(queued, None)
-                    self._coalesced_pending.discard(queued)
+                    latest = self._coalesced_messages.get(ckey)
+                    if latest is not None and latest[0] == cseq:
+                        self._coalesced_messages.pop(ckey, None)
                     return queued_event
             elif isinstance(queued, dict):
                 queued_event = str(queued.get("event") or "")
@@ -546,12 +612,21 @@ class ControlChannel:
                 return ""
         return None
 
-    def publish(self, metadata: dict, payload: bytes = b"", *, coalesce_key: tuple | None = None) -> None:
+    def publish(
+        self,
+        metadata: dict,
+        payload: bytes = b"",
+        *,
+        coalesce_key: tuple | None = None,
+        exclude_client=None,
+    ) -> None:
         if self._stop.is_set():
             return
         message = dict(metadata)
         if payload:
             message["_payload"] = payload
+        if exclude_client is not None:
+            message["_exclude_client"] = exclude_client
         if message.get("event") == "READY":
             self._latest_ready = message
         event = str(message.get("event") or "")
@@ -582,32 +657,34 @@ class ControlChannel:
         should_wake = False
         with self._lock:
             if key is not None:
-                self._coalesced_messages[key] = message
-                if key in self._coalesced_pending:
-                    return
+                self._coalesce_seq += 1
+                seq = self._coalesce_seq
                 if len(self._messages) >= MAX_PUBLISH_QUEUE_SIZE:
-                    if event in CRITICAL_PUBLISH_EVENTS:
-                        evicted = self._evict_non_critical_locked()
+                    evicted = self._evict_non_critical_locked()
+                    if len(self._messages) >= MAX_PUBLISH_QUEUE_SIZE:
+                        if event in CRITICAL_PUBLISH_EVENTS:
+                            if evicted is not None:
+                                should_log, dropped = self._record_dropped_message_locked(evicted)
+                                if should_log:
+                                    log_drop = (evicted, dropped)
+                            self._coalesced_messages[key] = (seq, message)
+                            self._messages.append((key, seq))
+                            should_wake = True
+                        else:
+                            should_log, dropped = self._record_dropped_message_locked(event)
+                            if should_log:
+                                log_drop = (event, dropped)
+                    else:
                         if evicted is not None:
                             should_log, dropped = self._record_dropped_message_locked(evicted)
                             if should_log:
                                 log_drop = (evicted, dropped)
-                            self._coalesced_pending.add(key)
-                            self._messages.append(key)
-                            should_wake = True
-                        else:
-                            # All queued items are critical; still keep critical event over hard cap.
-                            self._coalesced_pending.add(key)
-                            self._messages.append(key)
-                            should_wake = True
-                    else:
-                        self._coalesced_messages.pop(key, None)
-                        should_log, dropped = self._record_dropped_message_locked(event)
-                        if should_log:
-                            log_drop = (event, dropped)
+                        self._coalesced_messages[key] = (seq, message)
+                        self._messages.append((key, seq))
+                        should_wake = True
                 else:
-                    self._coalesced_pending.add(key)
-                    self._messages.append(key)
+                    self._coalesced_messages[key] = (seq, message)
+                    self._messages.append((key, seq))
                     should_wake = True
             else:
                 if len(self._messages) >= MAX_PUBLISH_QUEUE_SIZE:
@@ -1139,8 +1216,10 @@ class ControlChannel:
                 command = json.loads(line)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            if isinstance(command, dict) and client_id:
-                command.setdefault("_client_id", client_id)
+            if not isinstance(command, dict):
+                continue
+            if client_id:
+                command["_client_id"] = client_id
             try:
                 self._commands.put_nowait((client, command))
             except queue.Full:
@@ -1234,30 +1313,38 @@ class ControlChannel:
             active_topics = self._active_topics
             if not client_entries:
                 for item in pending:
-                    if isinstance(item, tuple):
-                        self._coalesced_messages.pop(item, None)
-                        self._coalesced_pending.discard(item)
+                    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], tuple):
+                        ckey, cseq = item
+                        latest = self._coalesced_messages.get(ckey)
+                        if latest is not None and latest[0] == cseq:
+                            self._coalesced_messages.pop(ckey, None)
                 return
 
-        tagged_chunks: list[tuple[str | None, bytes]] = []
+        tagged_chunks: list[tuple[str | None, str | None, object, bytes]] = []
         for item in pending:
             if self._stop.is_set():
                 break
-            if isinstance(item, tuple):
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], tuple):
+                ckey, cseq = item
                 with self._lock:
-                    message = self._coalesced_messages.pop(item, None)
-                    self._coalesced_pending.discard(item)
-                if message is None:
-                    continue
+                    latest = self._coalesced_messages.get(ckey)
+                    if latest is None or latest[0] != cseq:
+                        continue
+                    message = self._coalesced_messages.pop(ckey)[1]
             else:
                 message = item
             event = message.get("event")
+            exclude_client = message.pop("_exclude_client", None)
             if event == "MESH_DELETE":
-                self.mailboxes.release(str(message.get("mesh_uuid") or ""))
-            elif event == "SCENE_LOADED":
-                self.mailboxes.clear()
+                mesh_uuid = str(message.get("mesh_uuid") or "")
+                self.mailboxes.release(mesh_uuid)
+                self.mailboxes.release(f"{mesh_uuid}:verts")
             topic = EVENT_TOPIC.get(event)
-            if topic is not None and topic not in active_topics:
+            if event == "SCENE_LOADED":
+                if not (active_topics & SCENE_TOPICS):
+                    message.pop("_payload", None)
+                    continue
+            elif topic is not None and topic not in active_topics:
                 message.pop("_payload", None)
                 continue
             payload = message.pop("_payload", None)
@@ -1274,24 +1361,44 @@ class ControlChannel:
                 except ValueError as exc:
                     print(f"Live Link skipped oversized payload: {exc}")
                     continue
-            tagged_chunks.append((topic, self._encode_message(message)))
+            tagged_chunks.append((event, topic, exclude_client, self._encode_message(message)))
         self._flush_batch(tagged_chunks, client_entries)
         with self._lock:
             has_more = bool(self._messages)
         if has_more:
             self._wake()
 
-    def _flush_batch(self, tagged_chunks: list[tuple[str | None, bytes]], client_entries) -> None:
+    def _flush_batch(self, tagged_chunks: list[tuple[str | None, str | None, object, bytes]], client_entries) -> None:
         if not tagged_chunks:
             return
-        groups: dict[frozenset[str], list] = {}
+        has_excludes = any(exc is not None for _ev, _t, exc, _chunk in tagged_chunks)
+        if not has_excludes:
+            groups: dict[frozenset[str], list] = {}
+            for client, topics in client_entries:
+                groups.setdefault(topics, []).append(client)
+            for topics, group_clients in groups.items():
+                batch = b"".join(
+                    chunk
+                    for ev, topic, _exc, chunk in tagged_chunks
+                    if (ev == "SCENE_LOADED" and bool(topics & SCENE_TOPICS))
+                    or (ev != "SCENE_LOADED" and (topic is None or topic in topics))
+                )
+                if not batch:
+                    continue
+                for client in group_clients:
+                    self._queue_to_client(client, batch)
+            return
         for client, topics in client_entries:
-            groups.setdefault(topics, []).append(client)
-        for topics, group_clients in groups.items():
-            batch = b"".join(chunk for topic, chunk in tagged_chunks if topic is None or topic in topics)
-            if not batch:
-                continue
-            for client in group_clients:
+            batch = b"".join(
+                chunk
+                for ev, topic, exc, chunk in tagged_chunks
+                if exc is not client
+                and (
+                    (ev == "SCENE_LOADED" and bool(topics & SCENE_TOPICS))
+                    or (ev != "SCENE_LOADED" and (topic is None or topic in topics))
+                )
+            )
+            if batch:
                 self._queue_to_client(client, batch)
 
     def _cleanup_resources(self) -> None:

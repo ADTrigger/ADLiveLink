@@ -18,7 +18,7 @@ try:
 except ImportError:
     np = None
 
-from .transport import IncomingSharedMemoryCache
+from .transport import IncomingSharedMemoryCache, open_existing_readonly_shm
 from .uuid_registry import UUID_PROPERTY, ensure_uuid
 
 _RESERVED_PROP_KEYS = frozenset({UUID_PROPERTY, "_RNA_UI"})
@@ -37,7 +37,7 @@ def _apply_custom_properties(data_block, custom_props) -> tuple[bool, str]:
         else:
             try:
                 data_block[key] = value
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 return False, f"Invalid custom property '{key}': {exc}"
     return True, ""
 
@@ -56,7 +56,12 @@ def _find_in_collection(collection, target_uuid: str):
     if indexed is not None:
         try:
             indexed.as_pointer()
-            return indexed
+            if indexed.get(UUID_PROPERTY) == target_uuid:
+                name = getattr(indexed, "name", None)
+                if name is not None and collection.get(name) == indexed:
+                    return indexed
+            else:
+                _UUID_INDEX.pop(target_uuid, None)
         except ReferenceError:
             _UUID_INDEX.pop(target_uuid, None)
     for item in collection:
@@ -238,28 +243,13 @@ def apply_mesh_vertices_write(
     except (OSError, ValueError) as exc:
         return False, f"Failed to read shared memory payload: {exc}", mesh, mesh_uuid
 
-    copied = False
-    attributes = getattr(mesh, "attributes", None)
-    if attributes is not None:
-        pos_attr = attributes.get("position")
-        if pos_attr is not None and pos_attr.data_type == "FLOAT_VECTOR" and len(pos_attr.data) == vertex_count:
-            dst_ptr = pos_attr.data[0].as_pointer()
-            if dst_ptr:
-                if np is not None:
-                    src_arr = np.frombuffer(buffer, dtype=np.float32, count=vertex_count * 3, offset=base)
-                    ctypes.memmove(dst_ptr, src_arr.ctypes.data, coordinates_bytes)
-                else:
-                    ctypes.memmove(dst_ptr, buffer[base:base + coordinates_bytes], coordinates_bytes)
-                copied = True
-
-    if not copied:
-        if np is not None:
-            coords = np.frombuffer(buffer, dtype=np.float32, count=vertex_count * 3, offset=base)
-            mesh.vertices.foreach_set("co", coords)
-        else:
-            coords = array("f")
-            coords.frombytes(buffer[base:base + coordinates_bytes])
-            mesh.vertices.foreach_set("co", coords)
+    if np is not None:
+        coords = np.frombuffer(buffer, dtype=np.float32, count=vertex_count * 3, offset=base)
+        mesh.vertices.foreach_set("co", coords)
+    else:
+        coords = array("f")
+        coords.frombytes(buffer[base:base + coordinates_bytes])
+        mesh.vertices.foreach_set("co", coords)
 
     if command.get("update_normals", True):
         mesh.update()
@@ -278,11 +268,11 @@ def _snapshot_mesh_arrays(mesh) -> dict | None:
         return None
     co = array("f", bytes(vertex_count * 12))
     mesh.vertices.foreach_get("co", co)
-    loops = array("i", bytes(loop_count * 4))
+    loops = array("I", bytes(loop_count * 4))
     mesh.loops.foreach_get("vertex_index", loops)
-    loop_start = array("i", bytes(polygon_count * 4))
-    loop_total = array("i", bytes(polygon_count * 4))
-    material_index = array("i", bytes(polygon_count * 4))
+    loop_start = array("I", bytes(polygon_count * 4))
+    loop_total = array("I", bytes(polygon_count * 4))
+    material_index = array("I", bytes(polygon_count * 4))
     mesh.polygons.foreach_get("loop_start", loop_start)
     mesh.polygons.foreach_get("loop_total", loop_total)
     mesh.polygons.foreach_get("material_index", material_index)
@@ -579,6 +569,26 @@ def apply_light_write(
             return False, "matrix_world must be a 16-element float array", obj, object_uuid
         obj.matrix_world = mat
 
+    if "exposure" in command and command["exposure"] is not None and hasattr(light, "exposure"):
+        light.exposure = float(command["exposure"])
+    if "normalize" in command and command["normalize"] is not None and hasattr(light, "normalize"):
+        light.normalize = bool(command["normalize"])
+    if "use_shadow" in command and command["use_shadow"] is not None and hasattr(light, "use_shadow"):
+        light.use_shadow = bool(command["use_shadow"])
+    if "use_custom_distance" in command and command["use_custom_distance"] is not None and hasattr(light, "use_custom_distance"):
+        light.use_custom_distance = bool(command["use_custom_distance"])
+    if "cutoff_distance" in command and command["cutoff_distance"] is not None and hasattr(light, "cutoff_distance"):
+        light.cutoff_distance = float(command["cutoff_distance"])
+    if "use_soft_falloff" in command and command["use_soft_falloff"] is not None and hasattr(light, "use_soft_falloff"):
+        light.use_soft_falloff = bool(command["use_soft_falloff"])
+    if "diffuse_factor" in command and command["diffuse_factor"] is not None and hasattr(light, "diffuse_factor"):
+        light.diffuse_factor = float(command["diffuse_factor"])
+    if "specular_factor" in command and command["specular_factor"] is not None and hasattr(light, "specular_factor"):
+        light.specular_factor = float(command["specular_factor"])
+    if "transmission_factor" in command and command["transmission_factor"] is not None and hasattr(light, "transmission_factor"):
+        light.transmission_factor = float(command["transmission_factor"])
+    if "volume_factor" in command and command["volume_factor"] is not None and hasattr(light, "volume_factor"):
+        light.volume_factor = float(command["volume_factor"])
     if "shadow_soft_size" in command and command["shadow_soft_size"] is not None and hasattr(light, "shadow_soft_size"):
         light.shadow_soft_size = float(command["shadow_soft_size"])
     if "angle" in command and command["angle"] is not None and hasattr(light, "angle"):
@@ -595,6 +605,10 @@ def apply_light_write(
         light.size = float(command["size"])
     if "size_y" in command and command["size_y"] is not None and hasattr(light, "size_y"):
         light.size_y = float(command["size_y"])
+    if "spread" in command and command["spread"] is not None and hasattr(light, "spread"):
+        light.spread = float(command["spread"])
+    if "is_portal" in command and command["is_portal"] is not None and hasattr(light, "is_portal"):
+        light.is_portal = bool(command["is_portal"])
 
     ok_props, err_props = _apply_custom_properties(obj, command.get("custom_properties"))
     if not ok_props:
@@ -728,12 +742,37 @@ def apply_camera_write(
         cam.lens = float(command["lens_mm"])
     if "sensor_width_mm" in command and command["sensor_width_mm"] is not None:
         cam.sensor_width = float(command["sensor_width_mm"])
+    if "sensor_height_mm" in command and command["sensor_height_mm"] is not None:
+        cam.sensor_height = float(command["sensor_height_mm"])
+    if "sensor_fit" in command and command["sensor_fit"] is not None:
+        sf = str(command["sensor_fit"]).upper()
+        if sf in {"AUTO", "HORIZONTAL", "VERTICAL"}:
+            cam.sensor_fit = sf
+    if "shift_x" in command and command["shift_x"] is not None:
+        cam.shift_x = float(command["shift_x"])
+    if "shift_y" in command and command["shift_y"] is not None:
+        cam.shift_y = float(command["shift_y"])
     if "ortho_scale" in command and command["ortho_scale"] is not None:
         cam.ortho_scale = float(command["ortho_scale"])
     if "clip_start" in command and command["clip_start"] is not None:
         cam.clip_start = float(command["clip_start"])
     if "clip_end" in command and command["clip_end"] is not None:
         cam.clip_end = float(command["clip_end"])
+    dof_cmd = command.get("dof")
+    if isinstance(dof_cmd, dict) and getattr(cam, "dof", None) is not None:
+        dof = cam.dof
+        if "use_dof" in dof_cmd and dof_cmd["use_dof"] is not None:
+            dof.use_dof = bool(dof_cmd["use_dof"])
+        if "focus_distance" in dof_cmd and dof_cmd["focus_distance"] is not None:
+            dof.focus_distance = max(0.001, float(dof_cmd["focus_distance"]))
+        if "aperture_fstop" in dof_cmd and dof_cmd["aperture_fstop"] is not None:
+            dof.aperture_fstop = max(0.1, float(dof_cmd["aperture_fstop"]))
+        if "aperture_blades" in dof_cmd and dof_cmd["aperture_blades"] is not None:
+            dof.aperture_blades = int(dof_cmd["aperture_blades"])
+        if "aperture_rotation" in dof_cmd and dof_cmd["aperture_rotation"] is not None:
+            dof.aperture_rotation = float(dof_cmd["aperture_rotation"])
+        if "aperture_ratio" in dof_cmd and dof_cmd["aperture_ratio"] is not None:
+            dof.aperture_ratio = max(0.01, float(dof_cmd["aperture_ratio"]))
     if command.get("set_active", False) and scene is not None:
         scene.camera = obj
 
@@ -1047,7 +1086,7 @@ def materialize_payload(
     offset = int(shm_info.get("offset", 0))
     size = int(shm_info.get("size", 0))
     total_size = int(shm_info.get("total_size", 0))
-    if not name or size < 0:
+    if not name or offset < 0 or size < 0 or total_size < 0:
         return False
     if size == 0:
         command["_payload_bytes"] = b""
@@ -1056,7 +1095,7 @@ def materialize_payload(
     try:
         if not cache_mapping or is_one_off:
             target_size = max(total_size, offset + size)
-            mapping = mmap.mmap(-1, target_size, tagname=name, access=mmap.ACCESS_READ)
+            mapping = open_existing_readonly_shm(name, target_size)
             try:
                 command["_payload_bytes"] = bytes(mapping[offset:offset + size])
             finally:
@@ -1072,8 +1111,12 @@ def materialize_payload(
 def _payload_buffer(command: dict, shm_cache: IncomingSharedMemoryCache, needed: int, client_key=None):
     """Return ``(buffer, base_offset)`` for a command payload, preferring a materialised copy."""
 
+    if needed < 0:
+        raise ValueError("Invalid negative payload size")
     data = command.get("_payload_bytes")
     if data is not None:
+        if len(data) < needed:
+            raise ValueError("Materialized payload shorter than required size")
         return data, 0
     shm_info = command.get("shared_memory")
     if not isinstance(shm_info, dict):
@@ -1082,8 +1125,18 @@ def _payload_buffer(command: dict, shm_cache: IncomingSharedMemoryCache, needed:
     offset = int(shm_info.get("offset", 0))
     size = int(shm_info.get("size", needed))
     total_size = int(shm_info.get("total_size", 0))
-    if not name or size < needed:
+    if not name or offset < 0 or size < needed or total_size < 0:
         raise ValueError("Invalid shared_memory descriptor")
+    is_one_off = (offset == 0 and total_size == size)
+    if is_one_off:
+        target_size = max(total_size, offset + size)
+        mapping = open_existing_readonly_shm(name, target_size)
+        try:
+            raw = bytes(mapping[offset:offset + size])
+        finally:
+            mapping.close()
+        command["_payload_bytes"] = raw
+        return raw, 0
     mapping = shm_cache.get_mapping(name, offset + needed, total_size=total_size, owner=client_key)
     return mapping, offset
 
@@ -1099,10 +1152,20 @@ def _read_shm_bytes(command: dict, shm_cache: IncomingSharedMemoryCache, client_
     offset = int(shm_info.get("offset", 0))
     size = int(shm_info.get("size", 0))
     total_size = int(shm_info.get("total_size", 0))
-    if not name or size < 0:
+    if not name or offset < 0 or size < 0 or total_size < 0:
         raise ValueError("Invalid shared_memory descriptor")
     if size == 0:
         return b""
+    is_one_off = (offset == 0 and total_size == size)
+    if is_one_off:
+        target_size = max(total_size, offset + size)
+        mapping = open_existing_readonly_shm(name, target_size)
+        try:
+            raw = bytes(mapping[offset:offset + size])
+        finally:
+            mapping.close()
+        command["_payload_bytes"] = raw
+        return raw
     mapping = shm_cache.get_mapping(name, offset + size, total_size=total_size, owner=client_key)
     return bytes(mapping[offset:offset + size])
 

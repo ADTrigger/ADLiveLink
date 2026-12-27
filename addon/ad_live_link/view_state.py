@@ -6,6 +6,7 @@ import math
 
 import bpy
 
+from .extractor import collect_camera_dof
 from .uuid_registry import UUID_PROPERTY
 
 
@@ -62,6 +63,15 @@ def _camera_signature(camera_object, source: str, scene=None, window_matrix=None
         float(render.pixel_aspect_y),
     ) if render is not None else None
     proj_sig = _matrix_signature(window_matrix) if _is_valid_projection_matrix(window_matrix) else None
+    dof = collect_camera_dof(camera_object)
+    dof_sig = (
+        dof["use_dof"],
+        round(dof["focus_distance"], 5),
+        dof["aperture_fstop"],
+        dof["aperture_blades"],
+        dof["aperture_rotation"],
+        dof["aperture_ratio"],
+    )
     return (
         source,
         camera.type,
@@ -75,6 +85,7 @@ def _camera_signature(camera_object, source: str, scene=None, window_matrix=None
         float(camera.ortho_scale) if camera.type == "ORTHO" else 0.0,
         float(camera.clip_start),
         float(camera.clip_end),
+        dof_sig,
         render_sig,
         proj_sig,
     )
@@ -98,9 +109,14 @@ def _camera_state(camera_object, source: str, scene, window_matrix=None) -> dict
         "fov_degrees": fov_degrees if camera.type != "ORTHO" else 0.0,
         "lens_mm": lens,
         "sensor_width_mm": sensor_width,
+        "sensor_height_mm": float(getattr(camera, "sensor_height", 24.0)),
+        "sensor_fit": str(getattr(camera, "sensor_fit", "AUTO") or "AUTO"),
+        "shift_x": float(getattr(camera, "shift_x", 0.0)),
+        "shift_y": float(getattr(camera, "shift_y", 0.0)),
         "ortho_scale": float(camera.ortho_scale) if camera.type == "ORTHO" else 0.0,
         "clip_start": float(camera.clip_start),
         "clip_end": float(camera.clip_end),
+        "dof": collect_camera_dof(camera_object),
     }
     if _is_valid_projection_matrix(proj_matrix):
         state["projection_matrix"] = _matrix_values(proj_matrix)
