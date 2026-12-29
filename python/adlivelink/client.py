@@ -151,6 +151,11 @@ def _normalize_topics(topics: Iterable[str]) -> frozenset[str]:
             normalized.update(ALL_TOPICS)
         elif item in ALL_TOPICS:
             normalized.add(item)
+        elif item == "native_shader_trees":
+            raise ValueError(
+                "The Python SDK does not decode native_shader_trees yet;"
+                " use the C++ SDK for MATERIAL_TREE_UPDATE events."
+            )
         else:
             unknown.append(item)
     if unknown:

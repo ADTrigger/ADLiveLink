@@ -329,6 +329,12 @@ class RenderGeometrySyncer:
                         if (mode_category == "EDIT" and try_light_mesh)
                         else None
                     )
+                    uv_hash_unavailable = (
+                        mode_category == "EDIT"
+                        and try_light_mesh
+                        and getattr(getattr(evaluated_mesh, "uv_layers", None), "active", None) is not None
+                        and uv_hash is None
+                    )
                     uv_changed = (
                         mode_category == "EDIT"
                         and try_light_mesh
@@ -339,6 +345,7 @@ class RenderGeometrySyncer:
                         and topology == cached_topology
                         and not mat_assign_changed
                         and not uv_changed
+                        and not uv_hash_unavailable
                     ):
                         # Positions-only fast path; normals are recomputed on the client.
                         metadata, payload = self.collect_mesh_payload(

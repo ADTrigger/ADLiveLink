@@ -178,6 +178,21 @@ class EditUVFastPathTests(unittest.TestCase):
         self.syncer.reset()
         self.assertEqual(self.syncer.mesh_uv_hashes, {})
 
+    def test_unreadable_active_uv_layer_falls_back_to_full_mesh_update(self):
+        status, meta, _ = self._extract()
+        self.assertEqual((status, meta["event"]), ("ok", "MESH_UPDATE"))
+
+        class UnreadableUVData:
+            def __len__(self):
+                return 3
+
+            def foreach_get(self, _prop, _out):
+                raise RuntimeError("UV data is unavailable")
+
+        self.mesh.uv_layers.active.data = UnreadableUVData()
+        status, meta, _ = self._extract()
+        self.assertEqual((status, meta["event"]), ("ok", "MESH_UPDATE"))
+
 
 class NonNumpyTangentCleanupTests(unittest.TestCase):
     def test_calc_tangents_runtime_error_calls_free_tangents_without_numpy(self):
