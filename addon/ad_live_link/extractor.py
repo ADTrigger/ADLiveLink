@@ -529,6 +529,11 @@ def _mesh_binary(
                 if hasattr(mesh, "free_tangents"):
                     mesh.free_tangents()
             except RuntimeError:
+                try:
+                    if hasattr(mesh, "free_tangents"):
+                        mesh.free_tangents()
+                except Exception:
+                    pass
                 for li in range(loop_count):
                     tan_arr[li * 4 + 0] = 1.0
                     tan_arr[li * 4 + 3] = 1.0

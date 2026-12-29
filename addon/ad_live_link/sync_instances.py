@@ -30,6 +30,7 @@ class RenderInstancesSyncer:
         self.known_instances: dict[int, set[str]] = {}
         self.instance_meshes: dict[str, str] = {}
         self.instance_materials: dict[str, tuple] = {}
+        self.instance_names: dict[str, str] = {}
         self.instance_visibility: dict[str, tuple] = {}
         self.object_matrices: dict[str, tuple] = {}
         self.known_materials: dict[str, tuple] = {}
@@ -57,6 +58,10 @@ class RenderInstancesSyncer:
         self.last_image_count = -1
         self.last_light_count = -1
         self.last_armature_count = -1
+        self.last_material_pointers: set[int] | None = None
+        self.last_image_pointers: set[int] | None = None
+        self.last_light_pointers: set[int] | None = None
+        self.last_armature_pointers: set[int] | None = None
         self.last_modifiers_poll = 0.0
         self.last_modifiers_deep_poll = 0.0
 
@@ -64,6 +69,7 @@ class RenderInstancesSyncer:
         self.known_instances.clear()
         self.instance_meshes.clear()
         self.instance_materials.clear()
+        self.instance_names.clear()
         self.instance_visibility.clear()
         self.object_matrices.clear()
         self.known_materials.clear()
@@ -80,6 +86,10 @@ class RenderInstancesSyncer:
         self.last_image_count = -1
         self.last_light_count = -1
         self.last_armature_count = -1
+        self.last_material_pointers = None
+        self.last_image_pointers = None
+        self.last_light_pointers = None
+        self.last_armature_pointers = None
         self.last_modifiers_poll = 0.0
         self.last_modifiers_deep_poll = 0.0
 
@@ -260,6 +270,7 @@ class RenderInstancesSyncer:
                     published = True
                 self.known_materials[mat_uuid] = sig
             self.last_material_count = len(bpy.data.materials)
+            self.last_material_pointers = {m.as_pointer() for m in bpy.data.materials}
             return published
         current = {}
         for material in bpy.data.materials:
@@ -276,6 +287,7 @@ class RenderInstancesSyncer:
             published = True
         self.known_materials = current
         self.last_material_count = len(bpy.data.materials)
+        self.last_material_pointers = {m.as_pointer() for m in bpy.data.materials}
         return published
 
     def sync_material_trees(self, control, uuid_owners, *, full_snapshot: bool = False, dirty_pointers=None) -> bool:
@@ -365,6 +377,7 @@ class RenderInstancesSyncer:
                     published = True
                 self.known_lights[light_uuid] = sig
             self.last_light_count = len(bpy.data.lights)
+            self.last_light_pointers = {d.as_pointer() for d in bpy.data.lights}
             return published
         current = {}
         for obj in scene.objects:
@@ -386,6 +399,7 @@ class RenderInstancesSyncer:
             published = True
         self.known_lights = current
         self.last_light_count = len(bpy.data.lights)
+        self.last_light_pointers = {d.as_pointer() for d in bpy.data.lights}
         return published
 
     def sync_non_mesh_objects(
@@ -484,6 +498,7 @@ class RenderInstancesSyncer:
                     published = True
                 self.known_images[img_uuid] = sig
             self.last_image_count = len(bpy.data.images)
+            self.last_image_pointers = {d.as_pointer() for d in bpy.data.images}
             return published
         current = {}
         for image in bpy.data.images:
@@ -502,6 +517,7 @@ class RenderInstancesSyncer:
             published = True
         self.known_images = current
         self.last_image_count = len(bpy.data.images)
+        self.last_image_pointers = {d.as_pointer() for d in bpy.data.images}
         return published
 
     def sync_armatures(
@@ -526,6 +542,7 @@ class RenderInstancesSyncer:
                     published = True
                 self.known_armatures[arm_uuid] = sig
             self.last_armature_count = len(bpy.data.armatures)
+            self.last_armature_pointers = {d.as_pointer() for d in bpy.data.armatures}
             return published
         current = {}
         for obj in scene.objects:
@@ -545,17 +562,37 @@ class RenderInstancesSyncer:
             published = True
         self.known_armatures = current
         self.last_armature_count = len(bpy.data.armatures)
+        self.last_armature_pointers = {d.as_pointer() for d in bpy.data.armatures}
         return published
 
     def detect_collection_size_changes(self, scene, last_scene_object_count: int) -> None:
-        if len(bpy.data.materials) != self.last_material_count:
+        # Compare member pointers as well as len(): deleting one datablock while creating
+        # another in the same window keeps len() unchanged and would otherwise never
+        # mark dirty_*_full, leaking a ghost datablock on the client.
+        material_ptrs = {d.as_pointer() for d in bpy.data.materials}
+        if len(bpy.data.materials) != self.last_material_count or (
+            self.last_material_pointers is not None and material_ptrs != self.last_material_pointers
+        ):
             self.dirty_materials_full = True
-        if len(bpy.data.images) != self.last_image_count:
+        self.last_material_pointers = material_ptrs
+        image_ptrs = {d.as_pointer() for d in bpy.data.images}
+        if len(bpy.data.images) != self.last_image_count or (
+            self.last_image_pointers is not None and image_ptrs != self.last_image_pointers
+        ):
             self.dirty_images_full = True
-        if len(bpy.data.lights) != self.last_light_count:
+        self.last_image_pointers = image_ptrs
+        light_ptrs = {d.as_pointer() for d in bpy.data.lights}
+        if len(bpy.data.lights) != self.last_light_count or (
+            self.last_light_pointers is not None and light_ptrs != self.last_light_pointers
+        ):
             self.dirty_lights_full = True
-        if len(bpy.data.armatures) != self.last_armature_count:
+        self.last_light_pointers = light_ptrs
+        armature_ptrs = {d.as_pointer() for d in bpy.data.armatures}
+        if len(bpy.data.armatures) != self.last_armature_count or (
+            self.last_armature_pointers is not None and armature_ptrs != self.last_armature_pointers
+        ):
             self.dirty_armatures_full = True
+        self.last_armature_pointers = armature_ptrs
         if len(scene.objects) != last_scene_object_count:
             self.dirty_scene_objects_full = True
 

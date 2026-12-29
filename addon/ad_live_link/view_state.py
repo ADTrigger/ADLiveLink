@@ -22,6 +22,52 @@ def _perspective_fov(lens: float, sensor_width: float) -> float:
     return math.degrees(2.0 * math.atan(sensor_width / (2.0 * lens)))
 
 
+def _space_lens_and_sensor(space) -> tuple[float, float]:
+    """Return viewport lens/sensor width with Blender defaults (50mm / 36mm)."""
+
+    try:
+        lens = float(getattr(space, "lens", 50.0) or 50.0)
+    except (TypeError, ValueError):
+        lens = 50.0
+    if lens <= 0.0:
+        lens = 50.0
+    try:
+        sensor_size = float(getattr(space, "sensor_width", 36.0) or 36.0)
+    except (TypeError, ValueError):
+        sensor_size = 36.0
+    if sensor_size <= 0.0:
+        sensor_size = 36.0
+    return lens, sensor_size
+
+
+def _free_view_fov_degrees(space, lens: float, sensor_width: float, window_matrix) -> float:
+    """Horizontal FOV of a free viewport, respecting sensor_fit when aspect is known.
+
+    ``fov_degrees`` in the VIEW_UPDATE payload is a horizontal FOV (see
+    ``_camera_state``). Blender's ``sensor_fit`` chooses which axis the sensor
+    width maps to; when no reliable aspect ratio is available we fall back to
+    the horizontal approximation.
+    """
+
+    aspect = None
+    if _is_valid_projection_matrix(window_matrix):
+        try:
+            m00 = abs(float(window_matrix[0][0]))
+            m11 = abs(float(window_matrix[1][1]))
+            if m00 > 1e-12 and m11 > 0.0:
+                aspect = m11 / m00
+        except (IndexError, TypeError, ValueError):
+            aspect = None
+    sensor_fit = str(getattr(space, "sensor_fit", "AUTO") or "AUTO").upper()
+    if aspect is not None and aspect > 0.0:
+        sensor_height = float(getattr(space, "sensor_height", 24.0) or 24.0)
+        if sensor_fit == "VERTICAL":
+            return _perspective_fov(lens, sensor_height * aspect)
+        if sensor_fit == "AUTO" and aspect < 1.0:
+            return _perspective_fov(lens, sensor_height * aspect)
+    return _perspective_fov(lens, sensor_width)
+
+
 def _is_valid_projection_matrix(matrix) -> bool:
     if matrix is None:
         return False
@@ -217,12 +263,12 @@ def apply_view_state_write(command: dict, scene) -> tuple[bool, str, object | No
             touched_uuid = camera_object.get(UUID_PROPERTY) or ""
         except (AttributeError, TypeError):
             touched_uuid = ""
-        if region_3ds:
-            return True, "", touched, touched_uuid
+        # With or without viewports, the scene camera pose/data was applied above.
+        return True, "", touched, touched_uuid
 
     # Path B: no usable camera object — set the free-view region matrix directly.
     if not region_3ds:
-        return False, "No 3D viewport and no scene camera to control", touched, touched_uuid
+        return False, "No 3D viewport and no scene camera to control", None, ""
 
     try:
         view_matrix = matrix_world.inverted()
@@ -240,10 +286,12 @@ def apply_view_state_write(command: dict, scene) -> tuple[bool, str, object | No
                 space.clip_end = float(command["clip_end"])
             projection = str(command.get("projection") or "").upper()
             if command.get("ortho_scale") is not None and float(command["ortho_scale"]) > 0.0:
-                # Free view has no ortho_scale field; encode it through view_distance.
+                # Free view has no ortho_scale field; Blender computes
+                # ortho_scale = view_distance * sensor_width / lens for free view.
                 try:
-                    region_3d.view_distance = float(command["ortho_scale"]) * 0.5
-                except (AttributeError, TypeError):
+                    cur_lens, sensor_size = _space_lens_and_sensor(space)
+                    region_3d.view_distance = abs(float(command["ortho_scale"])) * cur_lens / sensor_size
+                except (AttributeError, TypeError, ValueError):
                     pass
             if projection == "ORTHO" and region_3d.view_perspective != "ORTHO":
                 if region_3d.view_perspective == "PERSP":
@@ -306,7 +354,12 @@ def collect_view_state_if_changed(scene, last_signature: tuple | None = None) ->
         view_matrix = region_3d.view_matrix
         lens = float(space.lens)
         perspective = region_3d.view_perspective
-        ortho_scale = float(region_3d.view_distance) if perspective == "ORTHO" else 0.0
+        _, sensor_size = _space_lens_and_sensor(space)
+        if perspective == "ORTHO":
+            # Matches BKE_camera_params_from_view3d: ortho_scale = dist * sensor_size / lens.
+            ortho_scale = max(0.0, float(region_3d.view_distance)) * sensor_size / lens
+        else:
+            ortho_scale = 0.0
         clip_start = float(space.clip_start)
         clip_end = float(space.clip_end)
         proj_sig = _matrix_signature(window_matrix) if _is_valid_projection_matrix(window_matrix) else None
@@ -328,13 +381,13 @@ def collect_view_state_if_changed(scene, last_signature: tuple | None = None) ->
         except ValueError:
             matrix_world = None
         if matrix_world is not None:
-            sensor_width = 36.0
+            sensor_width = sensor_size
             state = {
                 "event": "VIEW_UPDATE",
                 "source": "VIEWPORT",
                 "projection": "ORTHO" if perspective == "ORTHO" else "PERSP",
                 "matrix_world": _matrix_values(matrix_world),
-                "fov_degrees": _perspective_fov(lens, sensor_width),
+                "fov_degrees": _free_view_fov_degrees(space, lens, sensor_width, window_matrix),
                 "lens_mm": lens,
                 "sensor_width_mm": sensor_width,
                 "ortho_scale": ortho_scale,

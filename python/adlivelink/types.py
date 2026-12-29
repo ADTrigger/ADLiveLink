@@ -56,7 +56,8 @@ class VertexGroupWeights:
 class MeshData:
     mesh_uuid: str
     positions: np.ndarray        # float32 (V, 3)
-    normals: np.ndarray          # float32 (V, 3) per-vertex, or (T*3, 3) per-corner when per_corner_normals
+    normals: np.ndarray          # float32 (V, 3) per-vertex, or (T*3, 3) per-corner when per_corner_normals;
+                                 # may be empty (0, 3) after a vertex-only fast-path update until recomputed/full update
     indices: np.ndarray          # uint32  (T, 3)
     material_indices: np.ndarray # int32   (T,)
     uvs: np.ndarray | None = None            # float32 (L, 2) active UV layer

@@ -48,6 +48,8 @@ def _all_data_blocks() -> Iterable:
         bpy.data.node_groups,
         bpy.data.armatures,
         bpy.data.images,
+        getattr(bpy.data, "texts", ()),
+        getattr(bpy.data, "collections", ()),
     )
     for collection in collections:
         yield from collection
@@ -121,6 +123,9 @@ def data_block_kind(data_block) -> str:
         return "NODE_TREE"
     if isinstance(data_block, bpy.types.Collection):
         return "COLLECTION"
+    text_type = getattr(bpy.types, "Text", None)
+    if text_type is not None and isinstance(data_block, text_type):
+        return "TEXT"
     if isinstance(data_block, bpy.types.Image):
         return "IMAGE"
     if isinstance(data_block, bpy.types.Armature):

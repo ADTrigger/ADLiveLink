@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import weakref
 
 import numpy as np
@@ -35,6 +37,47 @@ out_dir = Path(sys.argv[sys.argv.index("--") + 1])
 mesh_types = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 UUID_PROP = "_live_link_uuid"
 
+# Fixed namespace for deterministic offline UUIDs so loading the same .blend in
+# different headless processes yields identical UUIDs for blocks that never had
+# a persisted ``_live_link_uuid`` custom property.
+_UUID5_NS = uuid.UUID("5d2f8c10-3a4b-4c6d-8e9f-0a1b2c3d4e5f")
+_UUID5_COLLECTIONS = (
+    "scenes", "materials", "worlds", "objects", "meshes", "curves", "cameras",
+    "lights", "images", "armatures", "node_groups", "collections", "textures",
+    "lattices", "metaballs", "fonts", "grease_pencils", "brushes", "palettes",
+    "linestyles", "workspaces", "sounds", "actions", "particles", "texts",
+    "movieclips", "masks",
+)
+
+
+def _seed_deterministic_uuids():
+    """Assign deterministic UUID5 values in memory only (never saves the .blend)."""
+    for coll_name in _UUID5_COLLECTIONS:
+        coll = getattr(bpy.data, coll_name, None)
+        if coll is None:
+            continue
+        try:
+            items = list(coll)
+        except TypeError:
+            continue
+        name_counts = {}
+        for block in items:
+            if block is None or not hasattr(block, "keys"):
+                continue
+            try:
+                nm = str(getattr(block, "name", ""))
+                occ = name_counts.get(nm, 0)
+                name_counts[nm] = occ + 1
+                if block.get(UUID_PROP):
+                    continue
+                bpy_type = getattr(getattr(block, "bl_rna", None), "identifier", None) or type(block).__name__
+                block[UUID_PROP] = str(uuid.uuid5(_UUID5_NS, f"{bpy_type}:{nm}:{occ}"))
+            except Exception:
+                continue
+
+
+_seed_deterministic_uuids()
+
 _uid_cache = {}
 def uid(block):
     val = block.get(UUID_PROP)
@@ -43,7 +86,7 @@ def uid(block):
     ptr = block.as_pointer()
     cached = _uid_cache.get(ptr)
     if cached is None:
-        cached = str(uuid.uuid4())
+        cached = str(uuid.uuid5(_UUID5_NS, f"{type(block).__name__}:{block.name}"))
         _uid_cache[ptr] = cached
     return cached
 
@@ -145,8 +188,9 @@ for mat in bpy.data.materials:
     bc = [float(c) for c in mat.diffuse_color[:4]]
     met = float(getattr(mat, "metallic", 0.0))
     rgh = float(getattr(mat, "roughness", 0.5))
+    mat_use_nodes = bool(getattr(mat, "use_nodes", False))
     nt = getattr(mat, "node_tree", None)
-    if nt is not None:
+    if mat_use_nodes and nt is not None:
         for n in nt.nodes:
             if n.type == "BSDF_PRINCIPLED":
                 if "Base Color" in n.inputs: bc = [float(c) for c in n.inputs["Base Color"].default_value[:4]]
@@ -155,7 +199,7 @@ for mat in bpy.data.materials:
                 break
     manifest["materials"][mu] = {
         "material_uuid": mu, "name": mat.name, "base_color": bc,
-        "metallic": met, "roughness": rgh, "use_nodes": nt is not None,
+        "metallic": met, "roughness": rgh, "use_nodes": mat_use_nodes,
         "custom_properties": _custom_props(mat),
     }
 
@@ -166,7 +210,7 @@ if scene.world is not None:
     strength = 1.0
     env_tex = None
     nt = getattr(w, "node_tree", None)
-    if nt is not None:
+    if bool(getattr(w, "use_nodes", False)) and nt is not None:
         for n in nt.nodes:
             if n.type == "BACKGROUND":
                 ci = n.inputs.get("Color")
@@ -395,9 +439,51 @@ def _find_blender(blender_exe: str | os.PathLike[str] | None) -> str:
     )
 
 
-def _cleanup_temp_dir(directory: Path) -> None:
-    """Remove the offline extraction temp directory after the root memmap is finalized."""
+# Tracks live root ``scene_bin`` memmaps without holding strong references.
+# np.memmap is unhashable so WeakSet/WeakKeyDictionary cannot be used; key by id()
+# and store a weakref alongside the owning temp directory.
+_LIVE_SCENE_BINS: dict[int, tuple[weakref.ref, Path]] = {}
+_LIVE_SCENE_BINS_LOCK = threading.Lock()
+
+
+def _close_scene_bin_mmap(scene_bin) -> None:
+    mmap_obj = getattr(scene_bin, "_mmap", None)
+    if mmap_obj is not None:
+        try:
+            mmap_obj.close()
+        except Exception:
+            pass
+
+
+def _cleanup_tracked_scene_bin(key: int, directory: Path) -> None:
+    with _LIVE_SCENE_BINS_LOCK:
+        entry = _LIVE_SCENE_BINS.pop(key, None)
+    scene_bin = entry[0]() if entry is not None else None
+    if scene_bin is not None:
+        _close_scene_bin_mmap(scene_bin)
     shutil.rmtree(directory, ignore_errors=True)
+
+
+def _cleanup_temp_dir(directory: Path, key: int, bin_ref: weakref.ref) -> None:
+    """Remove the offline extraction temp directory once the root memmap is collected.
+
+    Idempotent: safe to run from weakref.finalize or from explicit cleanup.
+    """
+    _cleanup_tracked_scene_bin(key, directory)
+
+
+def _cleanup_all_scene_bins_at_exit() -> None:
+    """Close any still-mapped scene.bin memmaps and remove their temp dirs at exit."""
+    with _LIVE_SCENE_BINS_LOCK:
+        entries = list(_LIVE_SCENE_BINS.items())
+    for key, (ref, directory) in entries:
+        scene_bin = ref()
+        if scene_bin is not None:
+            _close_scene_bin_mmap(scene_bin)
+        _cleanup_tracked_scene_bin(key, directory)
+
+
+atexit.register(_cleanup_all_scene_bins_at_exit)
 
 
 def _memmap_view(raw: np.memmap, offset: int, dtype, shape: tuple[int, ...]) -> np.ndarray:
@@ -455,7 +541,14 @@ def load_blend(
             # ``weakref.finalize`` runs only after ``scene_bin`` finishes ``ndarray_dealloc``
             # and closes its underlying mmap handle, so ``scene.bin`` can be removed cleanly
             # on Windows without hitting ``BufferError`` or file-in-use locks.
-            weakref.finalize(scene_bin, _cleanup_temp_dir, tmp_dir)
+            key = id(scene_bin)
+            bin_ref = weakref.ref(scene_bin)
+            with _LIVE_SCENE_BINS_LOCK:
+                stale = [k for k, (r, _d) in _LIVE_SCENE_BINS.items() if r() is None]
+                for k in stale:
+                    _LIVE_SCENE_BINS.pop(k, None)
+                _LIVE_SCENE_BINS[key] = (bin_ref, tmp_dir)
+            weakref.finalize(scene_bin, _cleanup_temp_dir, tmp_dir, key, bin_ref)
         else:
             # np.memmap refuses a zero-length file; an empty scene has no mesh payload.
             scene_bin = np.empty(0, dtype=np.uint8)
@@ -553,7 +646,7 @@ def load_blend(
             camera=obj["camera"],
         )
 
-    if manifest["world"] is not None:
+    if manifest.get("world") is not None:
         w = manifest["world"]
         c = w["color"]
         snap.world = WorldData(
@@ -563,6 +656,9 @@ def load_blend(
             strength=float(w["strength"]),
             environment_texture=w["environment_texture"],
         )
+    else:
+        # Match live WORLD_CLEARED / None semantics instead of keeping default WorldData().
+        snap.world = None
 
     if manifest["view"] is not None:
         v = manifest["view"]

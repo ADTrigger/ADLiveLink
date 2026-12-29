@@ -16,6 +16,7 @@ import bpy
 from . import app_bus
 from .config import CONTROL_HOST
 from .runtime import runtime
+from .transport import ALL_TOPICS
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _TCP_TABLE_OWNER_PID_ALL = 5
@@ -42,6 +43,12 @@ def _format_hhmmss(ts: float | None) -> str:
     if not ts:
         return ""
     return time.strftime("%H:%M:%S", time.localtime(ts))
+
+
+def _format_topics_label(topics) -> str:
+    if ALL_TOPICS.issubset(topics):
+        return "all"
+    return ", ".join(topics) if topics else "none"
 
 
 def _get_process_name(pid: int) -> str | None:
@@ -330,7 +337,7 @@ class ADLIVELINK_PT_panel(bpy.types.Panel):
                 sub.label(text=f"地址: {info['peer_ip']}:{info['peer_port']}")
                 topics = info.get("topics")
                 if topics is not None:
-                    topics_label = "all" if len(topics) >= 5 else (", ".join(topics) if topics else "none")
+                    topics_label = _format_topics_label(topics)
                     sub.label(text=f"订阅: {topics_label}")
 
                 desc_state = app_bus.get_client_describe_state(cid)

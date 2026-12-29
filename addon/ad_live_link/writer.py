@@ -5,6 +5,7 @@ from __future__ import annotations
 from array import array
 import base64
 import contextlib
+import copy
 import ctypes
 import io
 import mmap
@@ -42,10 +43,77 @@ def _apply_custom_properties(data_block, custom_props) -> tuple[bool, str]:
     return True, ""
 
 
+def _copy_value(value):
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return value
+
+
+def _snapshot_id_properties(data_block) -> dict:
+    """Snapshot mutable non-reserved ID properties so a failed write can roll back."""
+
+    snap: dict = {}
+    try:
+        keys = list(data_block.keys())
+    except Exception:
+        return snap
+    for key in keys:
+        if not isinstance(key, str) or key in _RESERVED_PROP_KEYS or key.startswith("_"):
+            continue
+        try:
+            snap[key] = _copy_value(data_block[key])
+        except Exception:
+            pass
+    return snap
+
+
+def _restore_id_properties(data_block, snapshot: dict) -> None:
+    try:
+        current_keys = list(data_block.keys())
+    except Exception:
+        current_keys = []
+    for key in current_keys:
+        if not isinstance(key, str) or key in _RESERVED_PROP_KEYS or key.startswith("_"):
+            continue
+        if key not in snapshot:
+            try:
+                del data_block[key]
+            except Exception:
+                pass
+    for key, value in snapshot.items():
+        try:
+            data_block[key] = _copy_value(value)
+        except Exception:
+            pass
+
+
+def _discard_created_datablock(collection, datablock, uuid_value: str, uuid_owners=None) -> None:
+    """Remove a datablock (and its UUID bookkeeping) created by a write that later failed."""
+
+    if uuid_owners is not None:
+        try:
+            uuid_owners.pop(uuid_value, None)
+        except Exception:
+            pass
+    if _UUID_INDEX.get(uuid_value) is datablock:
+        _UUID_INDEX.pop(uuid_value, None)
+    try:
+        collection.remove(datablock)
+    except Exception:
+        try:
+            collection.remove(datablock, do_unlink=True)
+        except Exception:
+            pass
+
+
 def _parse_matrix(raw) -> Matrix | None:
     if not isinstance(raw, (list, tuple)) or len(raw) != 16:
         return None
-    vals = [float(v) for v in raw]
+    try:
+        vals = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return None
     return Matrix((vals[0:4], vals[4:8], vals[8:12], vals[12:16]))
 
 
@@ -139,6 +207,42 @@ def apply_material_write(command: dict, uuid_owners: dict[str, int]) -> tuple[bo
     material_uuid = str(command.get("material_uuid") or "")
     material = _find_material_by_uuid(material_uuid)
 
+    # Parse and validate all simple value fields before touching the material.
+    new_name = None
+    if "name" in command and command["name"] is not None:
+        candidate = str(command["name"])
+        new_name = candidate if candidate else None
+    use_nodes = None
+    if "use_nodes" in command and command["use_nodes"] is not None:
+        use_nodes = bool(command["use_nodes"])
+    rgba = None
+    if "base_color" in command and command["base_color"] is not None:
+        raw_color = command["base_color"]
+        if not isinstance(raw_color, (list, tuple)) or len(raw_color) < 3:
+            return False, "base_color must be a 3- or 4-element float array", None, material_uuid
+        try:
+            rgba = (
+                float(raw_color[0]),
+                float(raw_color[1]),
+                float(raw_color[2]),
+                float(raw_color[3]) if len(raw_color) >= 4 else 1.0,
+            )
+        except (TypeError, ValueError) as exc:
+            return False, f"Invalid base_color: {exc}", None, material_uuid
+    metallic = None
+    if "metallic" in command and command["metallic"] is not None:
+        try:
+            metallic = float(command["metallic"])
+        except (TypeError, ValueError) as exc:
+            return False, f"Invalid metallic: {exc}", None, material_uuid
+    roughness = None
+    if "roughness" in command and command["roughness"] is not None:
+        try:
+            roughness = float(command["roughness"])
+        except (TypeError, ValueError) as exc:
+            return False, f"Invalid roughness: {exc}", None, material_uuid
+
+    created_material = False
     if material is None:
         if command.get("create_if_missing", False):
             name = str(command.get("name") or "Material")
@@ -149,56 +253,97 @@ def apply_material_write(command: dict, uuid_owners: dict[str, int]) -> tuple[bo
                 material_uuid = str(uuid4())
                 material[UUID_PROPERTY] = material_uuid
             uuid_owners[material_uuid] = material.as_pointer()
+            _index_uuid(material)
+            created_material = True
         else:
             return False, f"Material not found: {material_uuid}", None, material_uuid
 
-    if "name" in command and command["name"] is not None:
-        new_name = str(command["name"])
+    # Snapshot fields (and Principled BSDF sockets) modified below for rollback.
+    field_names = ("name", "use_nodes", "diffuse_color", "metallic", "roughness")
+    old_fields = {}
+    for attr in field_names:
+        if hasattr(material, attr):
+            value = getattr(material, attr)
+            if attr == "diffuse_color" and not isinstance(value, tuple):
+                try:
+                    value = tuple(float(v) for v in value)
+                except TypeError:
+                    pass
+            old_fields[attr] = _copy_value(value)
+    props_snapshot = _snapshot_id_properties(material)
+    bsdf_input_snapshot = []
+    initial_principled = _find_principled_bsdf(material)
+    if initial_principled is not None:
+        for socket_name in ("Base Color", "Metallic", "Roughness"):
+            sock = initial_principled.inputs.get(socket_name)
+            if sock is not None and hasattr(sock, "default_value"):
+                default_val = sock.default_value
+                if not isinstance(default_val, (int, float, tuple)):
+                    try:
+                        default_val = tuple(float(v) for v in default_val)
+                    except TypeError:
+                        pass
+                bsdf_input_snapshot.append((sock, _copy_value(default_val)))
+
+    def _rollback() -> None:
+        if created_material:
+            _discard_created_datablock(bpy.data.materials, material, material_uuid, uuid_owners)
+            return
+        for attr, value in old_fields.items():
+            try:
+                setattr(material, attr, _copy_value(value))
+            except Exception:
+                pass
+        for sock, value in bsdf_input_snapshot:
+            try:
+                sock.default_value = _copy_value(value)
+            except Exception:
+                pass
+        _restore_id_properties(material, props_snapshot)
+        try:
+            material.update_tag()
+        except Exception:
+            pass
+
+    try:
         if new_name and material.name != new_name:
             material.name = new_name
 
-    if "use_nodes" in command and command["use_nodes"] is not None:
-        material.use_nodes = bool(command["use_nodes"])
+        if use_nodes is not None:
+            material.use_nodes = use_nodes
 
-    principled = _find_principled_bsdf(material)
+        principled = _find_principled_bsdf(material)
 
-    if "base_color" in command and command["base_color"] is not None:
-        raw_color = command["base_color"]
-        if not isinstance(raw_color, (list, tuple)) or len(raw_color) < 3:
-            return False, "base_color must be a 3- or 4-element float array", material, material_uuid
-        rgba = (
-            float(raw_color[0]),
-            float(raw_color[1]),
-            float(raw_color[2]),
-            float(raw_color[3]) if len(raw_color) >= 4 else 1.0,
-        )
-        material.diffuse_color = rgba
-        if principled is not None:
-            bc_input = principled.inputs.get("Base Color")
-            if bc_input is not None and hasattr(bc_input, "default_value"):
-                bc_input.default_value = rgba
+        if rgba is not None:
+            material.diffuse_color = rgba
+            if principled is not None:
+                bc_input = principled.inputs.get("Base Color")
+                if bc_input is not None and hasattr(bc_input, "default_value"):
+                    bc_input.default_value = rgba
 
-    if "metallic" in command and command["metallic"] is not None:
-        metallic = float(command["metallic"])
-        if hasattr(material, "metallic"):
-            material.metallic = metallic
-        if principled is not None:
-            met_input = principled.inputs.get("Metallic")
-            if met_input is not None and hasattr(met_input, "default_value"):
-                met_input.default_value = metallic
+        if metallic is not None:
+            if hasattr(material, "metallic"):
+                material.metallic = metallic
+            if principled is not None:
+                met_input = principled.inputs.get("Metallic")
+                if met_input is not None and hasattr(met_input, "default_value"):
+                    met_input.default_value = metallic
 
-    if "roughness" in command and command["roughness"] is not None:
-        roughness = float(command["roughness"])
-        if hasattr(material, "roughness"):
-            material.roughness = roughness
-        if principled is not None:
-            rgh_input = principled.inputs.get("Roughness")
-            if rgh_input is not None and hasattr(rgh_input, "default_value"):
-                rgh_input.default_value = roughness
+        if roughness is not None:
+            if hasattr(material, "roughness"):
+                material.roughness = roughness
+            if principled is not None:
+                rgh_input = principled.inputs.get("Roughness")
+                if rgh_input is not None and hasattr(rgh_input, "default_value"):
+                    rgh_input.default_value = roughness
 
-    ok_props, err_props = _apply_custom_properties(material, command.get("custom_properties"))
-    if not ok_props:
-        return False, err_props, material, material_uuid
+        ok_props, err_props = _apply_custom_properties(material, command.get("custom_properties"))
+        if not ok_props:
+            _rollback()
+            return False, err_props, None if created_material else material, material_uuid
+    except Exception as exc:
+        _rollback()
+        return False, f"{type(exc).__name__}: {exc}", None if created_material else material, material_uuid
 
     material.update_tag()
     return True, "", material, material_uuid
@@ -215,6 +360,29 @@ def apply_mesh_vertices_write(
     mesh = _find_mesh_by_uuid(mesh_uuid)
     if mesh is None:
         return False, f"Mesh not found: {mesh_uuid}", None, mesh_uuid
+    if mesh_uuid.endswith(":eval") and not command.get("allow_base_mesh_write", False):
+        obj = _find_object_by_uuid(mesh_uuid[:-5])
+        has_shape_keys = False
+        try:
+            shape_keys = getattr(mesh, "shape_keys", None)
+            key_blocks = getattr(shape_keys, "key_blocks", None) if shape_keys is not None else None
+            has_shape_keys = key_blocks is not None and len(key_blocks) > 0
+        except Exception:
+            has_shape_keys = False
+        try:
+            has_modifiers = len(getattr(obj, "modifiers", ()) or ()) > 0
+        except Exception:
+            has_modifiers = False
+        if has_shape_keys or has_modifiers:
+            cause = "Shape Keys" if has_shape_keys else "modifiers"
+            return (
+                False,
+                f"Cannot write evaluated (:eval) vertices back to a base mesh with {cause}: "
+                "this would overwrite and pollute the rest mesh (pass allow_base_mesh_write=True "
+                "to confirm overwriting the base mesh)",
+                mesh,
+                mesh_uuid,
+            )
     if getattr(mesh, "is_editmode", False):
         return False, "Mesh is currently in Edit Mode", mesh, mesh_uuid
 
@@ -281,6 +449,52 @@ def _snapshot_mesh_arrays(mesh) -> dict | None:
         data = array("f", bytes(loop_count * 8))
         layer.uv.foreach_get("vector", data)
         uvs.append((layer.name, data))
+    # Best-effort extras: real Blender exposes corner_normals (sequence of Vectors or
+    # float3-like items) and color_attributes (FLOAT_COLOR/BYTE_COLOR per POINT/CORNER).
+    # Mock environments without these attributes simply skip them via AttributeError.
+    custom_normals = None
+    try:
+        corner_normals = getattr(mesh, "corner_normals", None)
+        if corner_normals is not None and len(corner_normals) == loop_count and loop_count > 0:
+            extracted = []
+            for cn in corner_normals:
+                vec = getattr(cn, "vector", cn)
+                extracted.append((float(vec[0]), float(vec[1]), float(vec[2])))
+            custom_normals = extracted
+    except Exception:
+        custom_normals = None
+    color_attrs = []
+    try:
+        color_attributes = getattr(mesh, "color_attributes", None)
+        if color_attributes is not None:
+            for attr in color_attributes:
+                try:
+                    data_type = str(getattr(attr, "data_type", "FLOAT_COLOR"))
+                    domain = str(getattr(attr, "domain", "POINT"))
+                    if data_type in ("FLOAT_COLOR", "BYTE_COLOR"):
+                        prop = "color"
+                        comps = 4
+                    elif data_type == "FLOAT":
+                        prop = "value"
+                        comps = 1
+                    else:
+                        continue
+                    count = len(attr.data)
+                    if count <= 0:
+                        continue
+                    values = array("f", bytes(count * comps * 4))
+                    attr.data.foreach_get(prop, values)
+                    color_attrs.append({
+                        "name": str(attr.name),
+                        "data_type": data_type,
+                        "domain": domain,
+                        "prop": prop,
+                        "values": values,
+                    })
+                except Exception:
+                    continue
+    except Exception:
+        color_attrs = []
     return {
         "vertex_count": vertex_count,
         "loop_count": loop_count,
@@ -291,6 +505,8 @@ def _snapshot_mesh_arrays(mesh) -> dict | None:
         "loop_total": loop_total,
         "material_index": material_index,
         "uvs": uvs,
+        "custom_normals": custom_normals,
+        "color_attributes": color_attrs,
     }
 
 
@@ -311,6 +527,28 @@ def _restore_mesh_arrays(mesh, snapshot: dict) -> None:
         layer = mesh.uv_layers.get(name) or mesh.uv_layers.new(name=name)
         layer.uv.foreach_set("vector", data)
     mesh.update()
+    for spec in snapshot.get("color_attributes", ()) or ():
+        try:
+            color_attributes = getattr(mesh, "color_attributes", None)
+            if color_attributes is None:
+                break
+            attr = color_attributes.get(spec["name"])
+            if attr is None:
+                attr = color_attributes.new(name=spec["name"], type=spec["data_type"], domain=spec["domain"])
+            attr.data.foreach_set(spec["prop"], spec["values"])
+        except Exception:
+            # Custom color layer restoration is best-effort; geometry is already restored.
+            pass
+    custom_normals = snapshot.get("custom_normals")
+    if custom_normals:
+        try:
+            normals_setter = getattr(mesh, "normals_split_custom_set", None)
+            if callable(normals_setter):
+                normals_setter(custom_normals)
+                mesh.update()
+        except Exception:
+            # Older/newer Blender builds may restrict custom normal setting on some meshes.
+            pass
 
 
 def apply_mesh_data_write(
@@ -324,32 +562,30 @@ def apply_mesh_data_write(
 
     mesh_uuid = str(command.get("mesh_uuid") or "")
     mesh = _find_mesh_by_uuid(mesh_uuid)
-    created = False
     if mesh is None:
         if not command.get("create_if_missing", False):
             return False, f"Mesh not found: {mesh_uuid}", None, mesh_uuid
-        name = str(command.get("name") or "Mesh")
-        mesh = bpy.data.meshes.new(name=name)
-        mesh_uuid = mesh_uuid or str(uuid4())
-        mesh[UUID_PROPERTY] = mesh_uuid
-        uuid_owners[mesh_uuid] = mesh.as_pointer()
-        created = True
     elif getattr(mesh, "is_editmode", False):
         return False, "Mesh is currently in Edit Mode", mesh, mesh_uuid
 
-    vertex_count = int(command.get("vertex_count", 0))
-    index_count = int(command.get("index_count", 0))
+    # Validate all payload parameters and bounds BEFORE creating any mesh so a bad
+    # command never leaves an orphan datablock or uuid_owners entry behind.
+    try:
+        vertex_count = int(command.get("vertex_count", 0))
+        index_count = int(command.get("index_count", 0))
+        co_bytes = int(command.get("coordinates_bytes", vertex_count * 12))
+        idx_bytes = int(command.get("indices_bytes", index_count * 4))
+        mat_idx_bytes = int(command.get("material_indices_bytes", 0))
+        uv_bytes = int(command.get("uvs_bytes", 0))
+        tri_loop_bytes = int(command.get("triangle_loops_bytes", 0))
+    except (TypeError, ValueError) as exc:
+        return False, f"Invalid integer field in mesh write: {exc}", mesh, mesh_uuid
     if vertex_count < 0 or index_count < 0 or (index_count % 3) != 0:
         return False, "Invalid vertex_count or index_count (must be multiple of 3)", mesh, mesh_uuid
     triangle_count = index_count // 3
     if index_count > 0 and vertex_count == 0:
         return False, "index_count requires vertex_count > 0", mesh, mesh_uuid
 
-    co_bytes = int(command.get("coordinates_bytes", vertex_count * 12))
-    idx_bytes = int(command.get("indices_bytes", index_count * 4))
-    mat_idx_bytes = int(command.get("material_indices_bytes", 0))
-    uv_bytes = int(command.get("uvs_bytes", 0))
-    tri_loop_bytes = int(command.get("triangle_loops_bytes", 0))
     if co_bytes != vertex_count * 12:
         return False, f"coordinates_bytes must equal vertex_count * 12 ({vertex_count * 12})", mesh, mesh_uuid
     if idx_bytes != index_count * 4:
@@ -385,7 +621,32 @@ def apply_mesh_data_write(
         if max_index >= vertex_count:
             return False, f"Index {max_index} out of range for {vertex_count} vertices", mesh, mesh_uuid
 
-    backup = _snapshot_mesh_arrays(mesh)
+    created_here = mesh is None
+    created_obj = None
+    created_obj_uuid = ""
+    if created_here:
+        name = str(command.get("name") or "Mesh")
+        mesh = bpy.data.meshes.new(name=name)
+        mesh_uuid = mesh_uuid or str(uuid4())
+        mesh[UUID_PROPERTY] = mesh_uuid
+        uuid_owners[mesh_uuid] = mesh.as_pointer()
+        _index_uuid(mesh)
+
+    def _cleanup_created_here() -> None:
+        nonlocal created_obj, created_obj_uuid
+        if created_obj is not None:
+            try:
+                bpy.data.objects.remove(created_obj, do_unlink=True)
+            except Exception:
+                pass
+            if created_obj_uuid:
+                uuid_owners.pop(created_obj_uuid, None)
+                if _UUID_INDEX.get(created_obj_uuid) is created_obj:
+                    _UUID_INDEX.pop(created_obj_uuid, None)
+            created_obj = None
+        _discard_created_datablock(bpy.data.meshes, mesh, mesh_uuid, uuid_owners)
+
+    backup = None if created_here else _snapshot_mesh_arrays(mesh)
     try:
         mesh.clear_geometry()
         if vertex_count > 0:
@@ -447,7 +708,22 @@ def apply_mesh_data_write(
         ok_props, err_props = _apply_custom_properties(mesh, command.get("custom_properties"))
         if not ok_props:
             raise ValueError(err_props)
+
+        if created_here and command.get("create_object", False) and scene is not None:
+            obj_name = str(command.get("object_name") or command.get("name") or mesh.name)
+            created_obj = bpy.data.objects.new(obj_name, mesh)
+            created_obj_uuid = str(command.get("object_uuid") or str(uuid4()))
+            created_obj[UUID_PROPERTY] = created_obj_uuid
+            uuid_owners[created_obj_uuid] = created_obj.as_pointer()
+            _index_uuid(created_obj)
+            mat = _parse_matrix(command.get("matrix_world"))
+            if mat is not None:
+                created_obj.matrix_world = mat
+            scene.collection.objects.link(created_obj)
     except Exception as exc:
+        if created_here:
+            _cleanup_created_here()
+            return False, f"{exc} (newly created mesh removed)", None, mesh_uuid
         if backup is not None:
             try:
                 _restore_mesh_arrays(mesh, backup)
@@ -460,17 +736,6 @@ def apply_mesh_data_write(
             pass
         return False, str(exc), mesh, mesh_uuid
 
-    if created and command.get("create_object", False) and scene is not None:
-        obj_name = str(command.get("object_name") or command.get("name") or mesh.name)
-        obj = bpy.data.objects.new(obj_name, mesh)
-        obj_uuid = str(command.get("object_uuid") or str(uuid4()))
-        obj[UUID_PROPERTY] = obj_uuid
-        uuid_owners[obj_uuid] = obj.as_pointer()
-        mat = _parse_matrix(command.get("matrix_world"))
-        if mat is not None:
-            obj.matrix_world = mat
-        scene.collection.objects.link(obj)
-
     return True, "", mesh, mesh_uuid
 
 
@@ -482,31 +747,89 @@ def apply_object_transform_write(command: dict) -> tuple[bool, str, object | Non
     if obj is None:
         return False, f"Object not found: {object_uuid}", None, object_uuid
 
+    new_name = None
     if "name" in command and command["name"] is not None:
-        new_name = str(command["name"])
+        candidate = str(command["name"])
+        new_name = candidate if candidate else None
+
+    mat_world = None
+    if "matrix_world" in command and command["matrix_world"] is not None:
+        mat_world = _parse_matrix(command["matrix_world"])
+        if mat_world is None:
+            return False, "matrix_world must be a 16-element float array", obj, object_uuid
+
+    # Resolve material references before mutating the object, and write through
+    # object-level material_slots (slot.link='OBJECT') so shared mesh datablocks
+    # used by other objects are never modified.
+    resolved_slots: list = []
+    slots = getattr(obj, "material_slots", None)
+    if "material_uuids" in command and isinstance(command["material_uuids"], list) and slots is not None:
+        mat_list = command["material_uuids"]
+        for idx, mat_uuid in enumerate(mat_list):
+            if idx >= len(slots):
+                break
+            mat = _find_material_by_uuid(str(mat_uuid)) if mat_uuid else None
+            resolved_slots.append((idx, mat))
+
+    old_name = obj.name
+    try:
+        old_matrix = Matrix(obj.matrix_world)
+    except Exception:
+        old_matrix = _copy_value(obj.matrix_world)
+    old_slot_states = [
+        (idx, getattr(slots[idx], "link", "OBJECT"), slots[idx].material)
+        for idx, _mat in resolved_slots
+    ]
+    props_snapshot = _snapshot_id_properties(obj)
+
+    def _rollback() -> None:
+        try:
+            obj.name = old_name
+        except Exception:
+            pass
+        try:
+            obj.matrix_world = old_matrix
+        except Exception:
+            pass
+        for idx, link, mat in old_slot_states:
+            try:
+                slot = slots[idx]
+                slot.link = link
+                # A DATA-linked slot already points back at the untouched mesh material.
+                if link == "OBJECT":
+                    slot.material = mat
+            except Exception:
+                pass
+        _restore_id_properties(obj, props_snapshot)
+        try:
+            obj.update_tag()
+        except Exception:
+            pass
+
+    try:
         if new_name and obj.name != new_name:
             obj.name = new_name
 
-    if "matrix_world" in command and command["matrix_world"] is not None:
-        mat = _parse_matrix(command["matrix_world"])
-        if mat is None:
-            return False, "matrix_world must be a 16-element float array", obj, object_uuid
-        obj.matrix_world = mat
+        if mat_world is not None:
+            obj.matrix_world = mat_world
 
-    if "material_uuids" in command and isinstance(command["material_uuids"], list):
-        if hasattr(obj.data, "materials"):
-            mat_list = command["material_uuids"]
-            obj.data.materials.clear()
-            for mat_uuid in mat_list:
-                if not mat_uuid:
-                    obj.data.materials.append(None)
-                else:
-                    mat = _find_material_by_uuid(str(mat_uuid))
-                    obj.data.materials.append(mat)
+        for idx, mat in resolved_slots:
+            slot = slots[idx]
+            try:
+                if getattr(slot, "link", "OBJECT") != "OBJECT":
+                    slot.link = "OBJECT"
+            except Exception:
+                # Some non-mesh objects do not allow changing slot.link.
+                pass
+            slot.material = mat
 
-    ok_props, err_props = _apply_custom_properties(obj, command.get("custom_properties"))
-    if not ok_props:
-        return False, err_props, obj, object_uuid
+        ok_props, err_props = _apply_custom_properties(obj, command.get("custom_properties"))
+        if not ok_props:
+            _rollback()
+            return False, err_props, obj, object_uuid
+    except Exception as exc:
+        _rollback()
+        return False, f"{type(exc).__name__}: {exc}", obj, object_uuid
 
     obj.update_tag()
     return True, "", obj, object_uuid
@@ -640,6 +963,21 @@ def apply_world_write(command: dict, scene) -> tuple[bool, str, object | None, s
         new_name = str(command["name"])
         if new_name and world.name != new_name:
             world.name = new_name
+
+    # Handle the node toggle before resolving the node tree / Background node so
+    # `use_nodes=True` in the same command takes effect immediately.
+    if "use_nodes" in command and command["use_nodes"] is not None:
+        world.use_nodes = bool(command["use_nodes"])
+
+    wants_strength = command.get("strength") is not None
+    wants_env = "environment_texture" in command and command["environment_texture"] is not None
+    if (wants_strength or wants_env) and not getattr(world, "use_nodes", False):
+        return (
+            False,
+            "World use_nodes is False; enable nodes or set use_nodes=True to apply strength/environment_texture",
+            world,
+            world_uuid,
+        )
 
     bg_node = None
     node_tree = getattr(world, "node_tree", None)
@@ -804,7 +1142,13 @@ def apply_custom_properties_write(command: dict, scene) -> tuple[bool, str, obje
     target_uuid = str(command.get("uuid") or "")
     target = None
     if target_type == "SCENE":
-        target = scene
+        if target_uuid:
+            scenes = getattr(bpy.data, "scenes", None)
+            target = _find_in_collection(scenes, target_uuid) if scenes is not None else None
+            if target is None:
+                return False, f"Scene not found for uuid: {target_uuid}", None, target_uuid
+        else:
+            target = scene
     elif target_type == "OBJECT":
         target = _find_object_by_uuid(target_uuid)
     elif target_type == "MESH":
@@ -1048,6 +1392,8 @@ def apply_rna_property(command: dict, scene, read: bool = False):
         value = _resolve_rna_value(command["value"], scene)
         container = _walk_tokens(target, tokens[:-1])
         kind, key = tokens[-1]
+        if isinstance(key, str) and (key == UUID_PROPERTY or key in _RESERVED_PROP_KEYS):
+            return False, f"Cannot modify reserved property '{key}' via WRITE_RNA_PROPERTY", target, target_uuid, None
         if kind == "attr":
             setattr(container, key, value)
         else:
@@ -1176,7 +1522,7 @@ def apply_text_block_write(command: dict, shm_cache: IncomingSharedMemoryCache, 
     text_uuid = str(command.get("text_uuid") or "")
     name = command.get("name")
     text_block = _find_in_collection(bpy.data.texts, text_uuid) if text_uuid else None
-    if text_block is None and name:
+    if text_block is None and not text_uuid and name:
         text_block = bpy.data.texts.get(str(name))
     if text_block is None:
         if not command.get("create_if_missing", True):
@@ -1347,7 +1693,7 @@ def apply_read_image_pixels(command: dict, control) -> tuple[bool, str, str, dic
     if inline_b64:
         result["data_b64"] = base64.b64encode(raw_bytes).decode("ascii")
     elif raw_bytes and control is not None:
-        result["shared_memory"] = control.mailboxes.write(f"image:{image_uuid}", raw_bytes)
+        result["shared_memory"] = control.mailboxes.write(f"image:{image_uuid}:{mode}", raw_bytes)
     return True, "", image_uuid, result
 
 
@@ -1452,6 +1798,81 @@ def apply_modifier_write(command: dict, uuid_owners: dict[str, int], scene):
     if modifiers is None:
         return False, f"Object '{obj.name}' does not support modifiers", obj, actual_uuid, None
 
+    def _modifier_sockets_for_inputs(mod, node_inputs):
+        """Yield target input sockets touched by a node_inputs command (best effort)."""
+
+        ng = getattr(mod, "node_group", None)
+        interface = getattr(ng, "interface", None) if ng is not None else None
+        items_tree = getattr(interface, "items_tree", None) if interface is not None else None
+        name_to_ident: dict[str, str] = {}
+        if items_tree is not None:
+            for item in items_tree:
+                if getattr(item, "item_type", "") == "SOCKET" and getattr(item, "in_out", "") == "INPUT":
+                    ident = str(getattr(item, "identifier", ""))
+                    if ident:
+                        name_to_ident[str(getattr(item, "name", ident))] = ident
+                        name_to_ident[ident] = ident
+        if isinstance(node_inputs, dict):
+            entries = [{"identifier": k, "value": v} for k, v in node_inputs.items()]
+        elif isinstance(node_inputs, list):
+            entries = [e for e in node_inputs if isinstance(e, dict)]
+        else:
+            return
+        props = getattr(mod, "properties", None)
+        sockets = getattr(props, "inputs", None) if props is not None else None
+        if sockets is None:
+            return
+        for entry in entries:
+            key = str(entry.get("identifier") or entry.get("name") or "")
+            ident = name_to_ident.get(key, key)
+            socket = getattr(sockets, ident, None) if ident else None
+            if socket is not None:
+                yield socket, entry
+
+    def _snapshot_modifier_state(mod, cmd):
+        attrs = {"name": mod.name}
+        for flag in ("show_viewport", "show_render", "show_in_editmode", "show_on_cage", "is_active"):
+            if flag in cmd and cmd[flag] is not None and hasattr(mod, flag):
+                attrs[flag] = getattr(mod, flag)
+        props = cmd.get("properties")
+        if isinstance(props, dict):
+            for key in props:
+                if isinstance(key, str) and hasattr(mod, key):
+                    try:
+                        attrs[key] = _copy_value(getattr(mod, key))
+                    except Exception:
+                        pass
+        sockets = []
+        if getattr(mod, "type", "") == "NODES" and cmd.get("node_inputs") is not None:
+            try:
+                for socket, entry in _modifier_sockets_for_inputs(mod, cmd.get("node_inputs")):
+                    state = {}
+                    if "value" in entry and hasattr(socket, "value"):
+                        state["value"] = _copy_value(socket.value)
+                    if entry.get("use_attribute") is not None and hasattr(socket, "type"):
+                        state["type"] = socket.type
+                    if entry.get("attribute_name") is not None and hasattr(socket, "attribute_name"):
+                        state["attribute_name"] = socket.attribute_name
+                    sockets.append((socket, state))
+            except Exception:
+                sockets = []
+        return attrs, sockets
+
+    def _restore_modifier_state(mod, snapshot) -> None:
+        attrs, sockets = snapshot
+        for key, value in attrs.items():
+            try:
+                setattr(mod, key, _copy_value(value))
+            except Exception:
+                pass
+        for socket, state in sockets:
+            for attr, value in state.items():
+                try:
+                    setattr(socket, attr, _copy_value(value))
+                except Exception:
+                    pass
+
+    added_mod = None
     try:
         if action == "ADD":
             mod_type = str(command.get("modifier_type") or command.get("type") or "").upper()
@@ -1459,6 +1880,7 @@ def apply_modifier_write(command: dict, uuid_owners: dict[str, int], scene):
                 return False, "Missing modifier_type for ADD", obj, actual_uuid, None
             mod_name = str(command.get("name") or mod_type.title())
             mod = modifiers.new(name=mod_name, type=mod_type)
+            added_mod = mod
             target_idx = command.get("index")
             if target_idx is not None:
                 cur_idx = len(modifiers) - 1
@@ -1495,10 +1917,31 @@ def apply_modifier_write(command: dict, uuid_owners: dict[str, int], scene):
             mod, idx, err = _find_modifier(obj, command)
             if mod is None:
                 return False, err, obj, actual_uuid, None
-            _apply_modifier_fields(mod, command, scene)
+            mod_snapshot = _snapshot_modifier_state(mod, command)
+            try:
+                _apply_modifier_fields(mod, command, scene)
+            except Exception as exc:
+                _restore_modifier_state(mod, mod_snapshot)
+                try:
+                    obj.update_tag()
+                except Exception:
+                    pass
+                return False, f"{type(exc).__name__}: {exc}", obj, actual_uuid, None
             obj.update_tag()
             return True, "", obj, actual_uuid, {"action": "UPDATE", "name": mod.name, "type": mod.type, "index": idx}
 
         return False, f"Unsupported WRITE_MODIFIER action: {action}", obj, actual_uuid, None
     except Exception as exc:
+        if added_mod is not None:
+            try:
+                modifiers.remove(added_mod)
+            except Exception:
+                try:
+                    obj.modifiers.remove(added_mod)
+                except Exception:
+                    pass
+            try:
+                obj.update_tag()
+            except Exception:
+                pass
         return False, f"{type(exc).__name__}: {exc}", obj, actual_uuid, None

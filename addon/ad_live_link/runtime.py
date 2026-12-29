@@ -195,6 +195,7 @@ class LiveLinkRuntime:
         self._last_edit_extract_s = 0.0
         self._pending_source_updates = {}
         self._last_consistency_check = 0.0
+        self._last_overflow_snapshot_time = 0.0
         self._last_visibility_poll = 0.0
         self._last_visibility_fingerprint = None
         self._stats = {
@@ -245,46 +246,86 @@ class LiveLinkRuntime:
             self.ring = None
             self.control = None
             raise
-        bpy.app.handlers.depsgraph_update_post.append(on_depsgraph_update)
-        bpy.app.handlers.frame_change_post.append(on_frame_change)
-        bpy.app.handlers.load_post.append(on_load_post)
-        bpy.app.handlers.save_post.append(on_save_post)
-        bpy.app.handlers.undo_pre.append(on_undo_redo_pre)
-        bpy.app.handlers.undo_post.append(on_undo_redo_post)
-        bpy.app.handlers.redo_pre.append(on_undo_redo_pre)
-        bpy.app.handlers.redo_post.append(on_undo_redo_post)
-        self._registered = True
-        app_bus.attach_runtime(self.control)
-        self._update_session_file()
-        self.control.publish(
-            {
-                "event": "READY",
-                "protocol_version": 2,
-                "control_host": CONTROL_HOST,
-                "control_port": self.control.port,
-                "shared_memory": self.ring.name,
-                "shared_memory_size": self.ring.total_size,
-                "capabilities": [
-                    "app_message",
-                    "subscriptions",
-                    "mesh_attributes",
-                    "ui_context",
-                    "armatures",
-                    "images",
-                    "extended_lights",
-                    "camera_dof",
-                    "instance_visibility",
-                    "native_shader_trees",
-                ],
-            }
-        )
-        self.publish_scene_snapshot()
-        bpy.app.timers.register(_timer_tick, first_interval=0.05, persistent=True)
-        self._timer_registered = True
-        if self._view_draw_handler is None and hasattr(bpy.types, "SpaceView3D"):
-            self._view_draw_handler = bpy.types.SpaceView3D.draw_handler_add(
-                _on_view3d_draw, (), "WINDOW", "POST_VIEW"
+        try:
+            bpy.app.handlers.depsgraph_update_post.append(on_depsgraph_update)
+            bpy.app.handlers.frame_change_post.append(on_frame_change)
+            bpy.app.handlers.load_post.append(on_load_post)
+            bpy.app.handlers.save_post.append(on_save_post)
+            bpy.app.handlers.undo_pre.append(on_undo_redo_pre)
+            bpy.app.handlers.undo_post.append(on_undo_redo_post)
+            bpy.app.handlers.redo_pre.append(on_undo_redo_pre)
+            bpy.app.handlers.redo_post.append(on_undo_redo_post)
+            self._registered = True
+            app_bus.attach_runtime(self.control)
+            self._update_session_file()
+            self.control.publish(
+                {
+                    "event": "READY",
+                    "protocol_version": 2,
+                    "control_host": CONTROL_HOST,
+                    "control_port": self.control.port,
+                    "shared_memory": self.ring.name,
+                    "shared_memory_size": self.ring.total_size,
+                    "capabilities": [
+                        "app_message",
+                        "subscriptions",
+                        "mesh_attributes",
+                        "ui_context",
+                        "armatures",
+                        "images",
+                        "extended_lights",
+                        "camera_dof",
+                        "instance_visibility",
+                        "native_shader_trees",
+                    ],
+                }
             )
+            self.publish_scene_snapshot()
+            bpy.app.timers.register(_timer_tick, first_interval=0.05, persistent=True)
+            self._timer_registered = True
+            if self._view_draw_handler is None and hasattr(bpy.types, "SpaceView3D"):
+                self._view_draw_handler = bpy.types.SpaceView3D.draw_handler_add(
+                    _on_view3d_draw, (), "WINDOW", "POST_VIEW"
+                )
+        except Exception:
+            try:
+                self.stop()
+            except Exception:
+                for handler_list, callback in (
+                    (bpy.app.handlers.depsgraph_update_post, on_depsgraph_update),
+                    (bpy.app.handlers.frame_change_post, on_frame_change),
+                    (bpy.app.handlers.load_post, on_load_post),
+                    (bpy.app.handlers.save_post, on_save_post),
+                    (bpy.app.handlers.undo_pre, on_undo_redo_pre),
+                    (bpy.app.handlers.undo_post, on_undo_redo_post),
+                    (bpy.app.handlers.redo_pre, on_undo_redo_pre),
+                    (bpy.app.handlers.redo_post, on_undo_redo_post),
+                ):
+                    try:
+                        _remove_handler(handler_list, callback)
+                    except Exception:
+                        pass
+                try:
+                    if self._timer_registered and bpy.app.timers.is_registered(_timer_tick):
+                        bpy.app.timers.unregister(_timer_tick)
+                except Exception:
+                    pass
+                self._timer_registered = False
+                self._registered = False
+                app_bus.detach_runtime(self.control)
+                if self.control is not None:
+                    try:
+                        self.control.stop()
+                    except Exception:
+                        pass
+                    self.control = None
+                if self.ring is not None:
+                    try:
+                        self.ring.close()
+                    except Exception:
+                        pass
+                    self.ring = None
+            raise
 
     def start_deferred(self):
         self.start()
@@ -295,8 +336,6 @@ class LiveLinkRuntime:
         self.start()
 
     def stop(self):
-        if not self._registered:
-            return
         if self._view_draw_handler is not None and hasattr(bpy.types, "SpaceView3D"):
             try:
                 bpy.types.SpaceView3D.draw_handler_remove(self._view_draw_handler, "WINDOW")
@@ -319,8 +358,8 @@ class LiveLinkRuntime:
         self._deferred_commands.clear()
         connected_ids = self.control.get_client_ids() if self.control is not None else []
         app_bus.detach_runtime(self.control)
-        stopped_cleanly = self.control.stop()
-        pending_events = self.control.pop_client_events()
+        stopped_cleanly = self.control.stop() if self.control is not None else True
+        pending_events = self.control.pop_client_events() if self.control is not None else []
         notified_disconnected: set[int] = set()
         for ev, cid in pending_events:
             if ev == "disconnected":
@@ -329,10 +368,11 @@ class LiveLinkRuntime:
         for cid in connected_ids:
             if cid not in notified_disconnected:
                 app_bus.dispatch_client_event("disconnected", cid)
-        if stopped_cleanly:
-            self.ring.close()
-        else:
-            self.control.defer_ring_close()
+        if self.ring is not None:
+            if stopped_cleanly:
+                self.ring.close()
+            elif self.control is not None:
+                self.control.defer_ring_close()
         self.control = None
         self.ring = None
         self._scene_sync.reset(clear_poll=True)
@@ -357,6 +397,7 @@ class LiveLinkRuntime:
         self._last_scene_pointer = None
         self._last_edit_extract_s = 0.0
         self._last_client_version = -1
+        self._last_overflow_snapshot_time = 0.0
         self._registered = False
 
     def _update_session_file(self, scene=None) -> None:
@@ -532,6 +573,8 @@ class LiveLinkRuntime:
                 material_uuids = object_material_uuids(obj)
                 mat_tuple = tuple(material_uuids)
                 materials_changed = inst.instance_materials.get(object_uuid) != mat_tuple
+                current_name = str(getattr(obj, "name", "") or "")
+                name_changed = inst.instance_names.get(object_uuid) != current_name
                 if geometry and want_geometry and obj.type in MESH_CONVERTIBLE_TYPES and obj.data is not None:
                     mesh_uuid = mesh_asset_uuid(obj)
                     if mesh_uuid not in sent_meshes:
@@ -558,10 +601,13 @@ class LiveLinkRuntime:
                             self._stats["mesh_updates"] += 1
                             self._stats["payload_bytes"] += len(payload)
                         sent_meshes.add(mesh_uuid)
-                    if want_instances and (inst.instance_meshes.get(object_uuid) != mesh_uuid or materials_changed):
+                    if want_instances and (
+                        inst.instance_meshes.get(object_uuid) != mesh_uuid or materials_changed or name_changed
+                    ):
                         view_layer = getattr(depsgraph, "view_layer", None) or getattr(bpy.context, "view_layer", None)
                         inst.instance_meshes[object_uuid] = mesh_uuid
                         inst.instance_materials[object_uuid] = mat_tuple
+                        inst.instance_names[object_uuid] = current_name
                         inst.instance_visibility[object_uuid] = object_visibility_signature(obj, view_layer=view_layer)
                         inst.object_matrices[object_uuid] = matrix
                         self.control.publish(
@@ -589,6 +635,7 @@ class LiveLinkRuntime:
                     mesh_uuid = inst.instance_meshes.get(object_uuid) or mesh_asset_uuid(obj)
                     inst.instance_meshes[object_uuid] = mesh_uuid
                     inst.instance_materials[object_uuid] = mat_tuple
+                    inst.instance_names[object_uuid] = current_name
                     inst.instance_visibility[object_uuid] = object_visibility_signature(obj, view_layer=view_layer)
                     inst.object_matrices[object_uuid] = matrix
                     self.control.publish(
@@ -656,6 +703,7 @@ class LiveLinkRuntime:
         current_instances = {}
         instance_meshes = {}
         instance_materials = {}
+        instance_names = {}
         instance_visibility = {}
         matrices = {}
         sent_meshes = set()
@@ -686,12 +734,14 @@ class LiveLinkRuntime:
             matrix = tuple(float(value) for row in instance.matrix_world for value in row)
             material_uuids = object_material_uuids(original_obj)
             mat_tuple = tuple(material_uuids)
+            current_name = str(getattr(original_obj, "name", "") or "")
             vis_sig = object_visibility_signature(
                 original_obj, view_layer=view_layer, render_visible_collections=render_vis_cols
             )
             is_new_instance = render_uuid not in inst.object_matrices
             mesh_binding_changed = inst.instance_meshes.get(render_uuid) != mesh_uuid
             materials_changed = inst.instance_materials.get(render_uuid) != mat_tuple
+            name_changed = inst.instance_names.get(render_uuid) != current_name
             visibility_changed = inst.instance_visibility.get(render_uuid) != vis_sig
             mesh_unknown = mesh_uuid not in geom.mesh_topologies
             matrix_changed = matrix != inst.object_matrices.get(render_uuid)
@@ -721,11 +771,19 @@ class LiveLinkRuntime:
             current_instances.setdefault(source_pointer, set()).add(render_uuid)
             instance_meshes[render_uuid] = mesh_uuid
             instance_materials[render_uuid] = mat_tuple
+            instance_names[render_uuid] = current_name
             instance_visibility[render_uuid] = vis_sig
             matrices[render_uuid] = matrix
 
             if include_instances:
-                if full_snapshot or is_new_instance or mesh_binding_changed or materials_changed or visibility_changed:
+                if (
+                    full_snapshot
+                    or is_new_instance
+                    or mesh_binding_changed
+                    or materials_changed
+                    or visibility_changed
+                    or name_changed
+                ):
                     self.control.publish(
                         collect_instance_binding(
                             instance,
@@ -763,12 +821,14 @@ class LiveLinkRuntime:
                 matrix = inst.matrix_signature(evaluated_obj)
                 material_uuids = object_material_uuids(obj)
                 mat_tuple = tuple(material_uuids)
+                current_name = str(getattr(obj, "name", "") or "")
                 vis_sig = object_visibility_signature(
                     obj, view_layer=view_layer, render_visible_collections=render_vis_cols
                 )
                 is_new_instance = render_uuid not in inst.object_matrices
                 mesh_binding_changed = inst.instance_meshes.get(render_uuid) != mesh_uuid
                 materials_changed = inst.instance_materials.get(render_uuid) != mat_tuple
+                name_changed = inst.instance_names.get(render_uuid) != current_name
                 visibility_changed = inst.instance_visibility.get(render_uuid) != vis_sig
                 mesh_unknown = mesh_uuid not in geom.mesh_topologies
                 matrix_changed = matrix != inst.object_matrices.get(render_uuid)
@@ -798,11 +858,19 @@ class LiveLinkRuntime:
                 current_instances.setdefault(source_pointer, set()).add(render_uuid)
                 instance_meshes[render_uuid] = mesh_uuid
                 instance_materials[render_uuid] = mat_tuple
+                instance_names[render_uuid] = current_name
                 instance_visibility[render_uuid] = vis_sig
                 matrices[render_uuid] = matrix
 
                 if include_instances:
-                    if full_snapshot or is_new_instance or mesh_binding_changed or materials_changed or visibility_changed:
+                    if (
+                        full_snapshot
+                        or is_new_instance
+                        or mesh_binding_changed
+                        or materials_changed
+                        or visibility_changed
+                        or name_changed
+                    ):
                         self.control.publish(
                             collect_object_instance_binding(
                                 obj,
@@ -829,6 +897,7 @@ class LiveLinkRuntime:
             inst.known_instances = current_instances
             inst.instance_meshes = instance_meshes
             inst.instance_materials = instance_materials
+            inst.instance_names = instance_names
             inst.instance_visibility = instance_visibility
             inst.object_matrices = matrices
 
@@ -853,6 +922,7 @@ class LiveLinkRuntime:
         if not target_topics:
             self._pending_snapshot_topics.difference_update(requested)
             self._snapshot_pending = bool(self._pending_snapshot_topics)
+            self.control.publish({"event": "SCENE_SNAPSHOT_COMPLETE", "topics": []})
             return
         want_viewport = TOPIC_VIEWPORT in target_topics
         want_meta = TOPIC_SCENE_META in target_topics
@@ -909,6 +979,7 @@ class LiveLinkRuntime:
             self._ui_context_sync.publish_if_changed(self.control, force=full_snapshot)
         self._pending_snapshot_topics.difference_update(target_topics)
         self._snapshot_pending = bool(self._pending_snapshot_topics)
+        self.control.publish({"event": "SCENE_SNAPSHOT_COMPLETE", "topics": sorted(target_topics)})
 
     def publish_scene_structure_changes(self):
         scene = getattr(bpy.context, "scene", None)
@@ -1257,14 +1328,35 @@ class LiveLinkRuntime:
                     if "material_uuids" in command and obj_uuid in inst.instance_materials:
                         inst.instance_materials[obj_uuid] = tuple(object_material_uuids(obj))
                     if multi_client:
-                        self.control.publish(
-                            {
-                                "event": "OBJECT_TRANSFORM",
-                                "object_uuid": obj_uuid,
-                                "matrix_world": list(mat_sig),
-                            },
-                            exclude_client=client,
-                        )
+                        has_material_or_name = "material_uuids" in command or "name" in command
+                        if has_material_or_name and (
+                            obj.type in MESH_CONVERTIBLE_TYPES or obj_uuid in inst.instance_meshes
+                        ):
+                            mesh_uuid = inst.instance_meshes.get(obj_uuid) or mesh_asset_uuid(obj)
+                            inst.instance_meshes[obj_uuid] = mesh_uuid
+                            material_uuids = object_material_uuids(obj)
+                            inst.instance_materials[obj_uuid] = tuple(material_uuids)
+                            inst.instance_names[obj_uuid] = str(getattr(obj, "name", "") or "")
+                            self.control.publish(
+                                collect_object_instance_binding(
+                                    obj,
+                                    mat_sig,
+                                    mesh_uuid,
+                                    material_uuids,
+                                    object_uuid=obj_uuid,
+                                    view_layer=getattr(bpy.context, "view_layer", None),
+                                ),
+                                exclude_client=client,
+                            )
+                        else:
+                            self.control.publish(
+                                {
+                                    "event": "OBJECT_TRANSFORM",
+                                    "object_uuid": obj_uuid,
+                                    "matrix_world": list(mat_sig),
+                                },
+                                exclude_client=client,
+                            )
             self._send_write_ack(client, command, ok, error, obj_uuid)
         elif event == "WRITE_MODIFIER":
             ok, error, obj, obj_uuid, result = apply_modifier_write(command, self._uuid_owners, scene)
@@ -1526,11 +1618,24 @@ class LiveLinkRuntime:
         if self._last_scene_pointer is not None and scene_pointer != self._last_scene_pointer:
             self._last_scene_pointer = scene_pointer
             self._geometry_sync.clear_caches()
+            if self.control is not None:
+                self.control.mailboxes.release_prefix("image:")
             active_scene_topics = active_topics & SCENE_TOPICS
             if active_scene_topics:
                 self._pending_snapshot_topics.update(active_scene_topics)
                 self._snapshot_pending = True
             self._update_session_file(scene)
+        if self.control is not None and self.control.consume_publish_overflow():
+            now = perf_counter()
+            if (
+                self._last_overflow_snapshot_time == 0.0
+                or now - self._last_overflow_snapshot_time >= 0.25
+            ):
+                self._last_overflow_snapshot_time = now
+                active_scene_topics = self._active_topics() & SCENE_TOPICS
+                if active_scene_topics:
+                    self._pending_snapshot_topics.update(active_scene_topics)
+                    self._snapshot_pending = True
         if self._snapshot_pending or self._pending_snapshot_topics:
             pending_topics = (
                 frozenset(self._pending_snapshot_topics)
@@ -1738,6 +1843,7 @@ def on_load_post(_dummy):
         runtime._timer_registered = True
     if runtime.control is not None:
         runtime._update_session_file()
+        runtime.control.purge_events({"MESH_DELETE"})
         runtime.control.mailboxes.clear()
         if runtime._active_topics() & SCENE_TOPICS:
             runtime.control.publish({"event": "SCENE_LOADED"})

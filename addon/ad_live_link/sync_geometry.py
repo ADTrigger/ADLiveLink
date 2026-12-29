@@ -22,6 +22,7 @@ class RenderGeometrySyncer:
         self.mesh_topologies: dict[str, tuple[int, int, int]] = {}
         self.mesh_scratch: dict[str, dict] = {}
         self.mesh_mat_hashes: dict[str, int] = {}
+        self.mesh_uv_hashes: dict[str, tuple[str, int, int] | None] = {}
         self.mesh_payload_hashes: dict[str, tuple] = {}
         self.sculpt_payload_hashes: dict[str, tuple] = {}
         self.suppressed_mesh_echoes: dict[int, float] = {}
@@ -31,6 +32,7 @@ class RenderGeometrySyncer:
         self.mesh_topologies.clear()
         self.mesh_scratch.clear()
         self.mesh_mat_hashes.clear()
+        self.mesh_uv_hashes.clear()
         self.mesh_payload_hashes.clear()
         self.sculpt_payload_hashes.clear()
 
@@ -43,6 +45,7 @@ class RenderGeometrySyncer:
         self.mesh_topologies.clear()
         self.mesh_scratch.clear()
         self.mesh_mat_hashes.clear()
+        self.mesh_uv_hashes.clear()
         self.mesh_payload_hashes.clear()
         self.sculpt_payload_hashes.clear()
         self.suppressed_mesh_echoes.clear()
@@ -91,6 +94,8 @@ class RenderGeometrySyncer:
         (``MESH_VERTICES_UPDATE``) use separate mailbox keys (``mesh_uuid`` vs
         ``f"{mesh_uuid}:verts"``) so a vertex-only write can never supersede an
         in-flight full topology update in the same seqlock sequence space.
+        ``vertices_only=True`` carries positions only; normals are recomputed on the
+        client (or refreshed by a subsequent full ``MESH_UPDATE``).
 
         When ``check_unchanged=True`` (or ``sculpt_dedup=True``), extraction runs into a
         reusable staging buffer first so unchanged frames never advance the mailbox
@@ -204,6 +209,35 @@ class RenderGeometrySyncer:
                 return True
         return False
 
+    @staticmethod
+    def _active_uv_hash(mesh) -> tuple[str, int, int] | None:
+        """Lightweight fingerprint of the active UV layer coordinates (EDIT fast path guard)."""
+        uv_layers = getattr(mesh, "uv_layers", None)
+        if not uv_layers:
+            return None
+        layer = getattr(uv_layers, "active", None)
+        if layer is None:
+            return None
+        from array import array
+
+        uv_prop = getattr(layer, "uv", None)
+        data = uv_prop if uv_prop is not None else getattr(layer, "data", None)
+        if data is None:
+            return None
+        count = len(data) * 2
+        layer_name = str(getattr(layer, "name", "") or "")
+        if count == 0:
+            return (layer_name, 0, 0)
+        buf = array("f", [0.0]) * count
+        try:
+            if uv_prop is not None:
+                data.foreach_get("vector", buf)
+            else:
+                data.foreach_get("uv", buf)
+        except Exception:
+            return None
+        return (layer_name, count, zlib.crc32(buf.tobytes()))
+
     def extract_for_single_object(
         self,
         control,
@@ -290,7 +324,23 @@ class RenderGeometrySyncer:
                         mat_hash is not None
                         and self.mesh_mat_hashes.get(mesh_uuid) != mat_hash
                     )
-                    if try_light_mesh and topology == cached_topology and not mat_assign_changed:
+                    uv_hash = (
+                        self._active_uv_hash(evaluated_mesh)
+                        if (mode_category == "EDIT" and try_light_mesh)
+                        else None
+                    )
+                    uv_changed = (
+                        mode_category == "EDIT"
+                        and try_light_mesh
+                        and uv_hash != self.mesh_uv_hashes.get(mesh_uuid)
+                    )
+                    if (
+                        try_light_mesh
+                        and topology == cached_topology
+                        and not mat_assign_changed
+                        and not uv_changed
+                    ):
+                        # Positions-only fast path; normals are recomputed on the client.
                         metadata, payload = self.collect_mesh_payload(
                             control, mesh_uuid, evaluated_mesh, vertices_only=True, sculpt_dedup=sculpt_dedup
                         )
@@ -303,6 +353,8 @@ class RenderGeometrySyncer:
                         self.mesh_topologies[mesh_uuid] = topology
                         if mat_hash is not None:
                             self.mesh_mat_hashes[mesh_uuid] = mat_hash
+                        if mode_category == "EDIT":
+                            self.mesh_uv_hashes[mesh_uuid] = self._active_uv_hash(evaluated_mesh)
             finally:
                 evaluated_obj.to_mesh_clear()
 
@@ -327,6 +379,8 @@ class RenderGeometrySyncer:
                         self.mesh_topologies[mesh_uuid] = topology
                         if mode_category == "EDIT" and len(obj.material_slots) > 1:
                             self.mesh_mat_hashes[mesh_uuid] = self.mesh_material_index_hash(evaluated_mesh)
+                        if mode_category == "EDIT":
+                            self.mesh_uv_hashes[mesh_uuid] = self._active_uv_hash(evaluated_mesh)
                 finally:
                     evaluated_obj.to_mesh_clear()
 
@@ -417,6 +471,7 @@ class RenderGeometrySyncer:
             self.mesh_topologies.pop(mesh_uuid, None)
             self.mesh_scratch.pop(mesh_uuid, None)
             self.mesh_mat_hashes.pop(mesh_uuid, None)
+            self.mesh_uv_hashes.pop(mesh_uuid, None)
             self.mesh_payload_hashes.pop(mesh_uuid, None)
             self.sculpt_payload_hashes.pop(mesh_uuid, None)
             control.publish({"event": "MESH_DELETE", "mesh_uuid": mesh_uuid})

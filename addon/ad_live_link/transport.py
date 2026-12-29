@@ -328,10 +328,10 @@ class SharedMemoryMailboxStore:
             pass
 
     def _retire(self, mailbox: _Mailbox) -> None:
-        if mailbox.revision:
-            self._retired.append((mailbox.memory, time.monotonic() + MAILBOX_RETAIN_TIMEOUT))
-        else:
-            self._release_memory(mailbox.memory)
+        # Retain even blocks with revision == 0 (begin_write started but not yet
+        # committed): the writer holds a live memoryview into the block and must be
+        # able to commit or abort it without writing into unmapped memory.
+        self._retired.append((mailbox.memory, time.monotonic() + MAILBOX_RETAIN_TIMEOUT))
 
     def _trim(self) -> None:
         """Free replaced blocks whose grace period elapsed; callers hold ``_lock``."""
@@ -390,6 +390,16 @@ class SharedMemoryMailboxStore:
             if mailbox is not None:
                 self._retire(mailbox)
             self._trim()
+
+    def release_prefix(self, prefix: str) -> int:
+        with self._lock:
+            keys = [key for key in self._mailboxes if key.startswith(prefix)]
+            for key in keys:
+                mailbox = self._mailboxes.pop(key, None)
+                if mailbox is not None:
+                    self._retire(mailbox)
+            self._trim()
+            return len(keys)
 
     def clear(self) -> None:
         with self._lock:
@@ -502,6 +512,7 @@ class ControlChannel:
         self._coalesced_messages: dict[tuple, tuple[int, dict]] = {}
         self._coalesce_seq = 0
         self._dropped_messages = 0
+        self._publish_overflowed = False
         self._last_publish_drop_log_time = 0.0
         self._commands = queue.Queue(maxsize=512)
         self._commands_backpressured = False
@@ -598,6 +609,7 @@ class ControlChannel:
                 queued_event = str(ckey[0])
                 if queued_event not in CRITICAL_PUBLISH_EVENTS:
                     del self._messages[idx]
+                    self._publish_overflowed = True
                     latest = self._coalesced_messages.get(ckey)
                     if latest is not None and latest[0] == cseq:
                         self._coalesced_messages.pop(ckey, None)
@@ -606,11 +618,49 @@ class ControlChannel:
                 queued_event = str(queued.get("event") or "")
                 if queued_event not in CRITICAL_PUBLISH_EVENTS:
                     del self._messages[idx]
+                    self._publish_overflowed = True
                     return queued_event
             else:
                 del self._messages[idx]
+                self._publish_overflowed = True
                 return ""
         return None
+
+    def purge_events(self, events: set[str]) -> int:
+        """Remove queued messages whose event name is in ``events``; return count removed."""
+        if not events:
+            return 0
+        with self._lock:
+            if not self._messages:
+                return 0
+            kept = deque()
+            removed = 0
+            for queued in self._messages:
+                if isinstance(queued, tuple) and len(queued) == 2 and isinstance(queued[0], tuple):
+                    ckey, cseq = queued
+                    latest = self._coalesced_messages.get(ckey)
+                    if latest is not None and str(latest[1].get("event") or "") in events:
+                        removed += 1
+                        if latest[0] == cseq:
+                            self._coalesced_messages.pop(ckey, None)
+                        continue
+                    kept.append(queued)
+                elif isinstance(queued, dict):
+                    if str(queued.get("event") or "") in events:
+                        removed += 1
+                    else:
+                        kept.append(queued)
+                else:
+                    kept.append(queued)
+            self._messages = kept
+            return removed
+
+    def consume_publish_overflow(self) -> bool:
+        """Return and clear the non-critical publish drop/eviction flag."""
+        with self._lock:
+            overflowed = self._publish_overflowed
+            self._publish_overflowed = False
+            return overflowed
 
     def publish(
         self,
@@ -630,6 +680,20 @@ class ControlChannel:
         if message.get("event") == "READY":
             self._latest_ready = message
         event = str(message.get("event") or "")
+        # Reclaim mailbox resources synchronously at publish time on the caller (main)
+        # thread, rather than later on the control thread: (a) it must run even when no
+        # clients are currently connected, and (b) a queued old MESH_DELETE must never
+        # release a newly written mailbox that reused the same key after recreation.
+        if event == "MESH_DELETE":
+            mesh_uuid = str(message.get("mesh_uuid") or "")
+            if mesh_uuid:
+                self.mailboxes.release(mesh_uuid)
+                self.mailboxes.release(f"{mesh_uuid}:verts")
+        elif event == "IMAGE_DELETE":
+            image_uuid = str(message.get("image_uuid") or message.get("uuid") or "")
+            if image_uuid:
+                self.mailboxes.release_prefix(f"image:{image_uuid}:")
+                self.mailboxes.release(f"image:{image_uuid}")
         key = coalesce_key
         if key is None:
             coalesce_id = (
@@ -672,6 +736,7 @@ class ControlChannel:
                             should_wake = True
                         else:
                             should_log, dropped = self._record_dropped_message_locked(event)
+                            self._publish_overflowed = True
                             if should_log:
                                 log_drop = (event, dropped)
                     else:
@@ -698,6 +763,7 @@ class ControlChannel:
                         should_wake = True
                     else:
                         should_log, dropped = self._record_dropped_message_locked(event)
+                        self._publish_overflowed = True
                         if should_log:
                             log_drop = (event, dropped)
                 else:
@@ -1310,6 +1376,11 @@ class ControlChannel:
                 (client, self._client_topics.get(client, ALL_TOPICS))
                 for client in self._clients
             )
+            # Refresh expired handshake grace deadlines locally; do not rely on another
+            # thread calling get_active_topics() before _send_pending, otherwise topic
+            # events are silently filtered while topic-less events still get through.
+            if self._client_handshake_deadline:
+                self._recompute_active_topics_locked()
             active_topics = self._active_topics
             if not client_entries:
                 for item in pending:
@@ -1335,10 +1406,6 @@ class ControlChannel:
                 message = item
             event = message.get("event")
             exclude_client = message.pop("_exclude_client", None)
-            if event == "MESH_DELETE":
-                mesh_uuid = str(message.get("mesh_uuid") or "")
-                self.mailboxes.release(mesh_uuid)
-                self.mailboxes.release(f"{mesh_uuid}:verts")
             topic = EVENT_TOPIC.get(event)
             if event == "SCENE_LOADED":
                 if not (active_topics & SCENE_TOPICS):

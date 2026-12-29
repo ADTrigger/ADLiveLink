@@ -329,3 +329,26 @@
 
 3. **第三梯队（性能与细节）**
    - 把 `material_index` 等 `PROP_UNSIGNED` 的 buffer 改成 `np.uint32`/`array("I")`（单此一项即可消除大网格 `foreach_get` 的百倍 Python 循环开销）；把邮箱缓存改为真正的 LRU（`OrderedDict.move_to_end`）并在 `MESH_DELETE`/`SCENE_LOADED` 时清理；消除网格解包双重拷贝；用 tuple 签名替代 `json.dumps` 并对纯 transform 更新避免全量修改器 RNA 反射。
+
+---
+
+## 复核更正与当前仍成立的问题（2026-12-28）
+
+对照当前工作区源码复核后，以下初次审查结论已经过时，应从缺陷清单中撤销：
+
+- **Timer 顶层异常会导致永久停摆**：`runtime.py` 的 `_timer_tick()` 现已捕获 `runtime.timer_tick()` 抛出的异常并返回重试间隔，不能再断言 Blender timer 会因这些异常直接注销。命令循环内也有异常捕获并向写命令发送失败 ACK。逐命令容错和状态恢复仍可继续评估，但初次报告所述的“单条异常直接永久打停 timer”不成立。
+- **Python 邮箱读取失败完全不触发恢复**：`client.py` 当前在邮箱映射失败、序号不匹配、payload 长度异常及重试耗尽等分支调用 `_request_slice_recovery()`。初次报告第 3 条中关于 Python 端恢复缺失的结论不成立。
+- **`SCENE_LOADED` 只发给 `scene_meta` 订阅者**：`transport.py` 在发送批次过滤中对 `SCENE_LOADED` 使用 `topics & SCENE_TOPICS`，任意场景主题订阅者都可收到该事件。初次报告第 5 条的主题过滤结论不成立。
+- **Python SDK 的 `pyproject.toml` README 路径越出包目录**：当前配置为 `readme = "README.md"`，初次报告第 11 条的路径错误结论已过时。
+- **离线加载临时目录依赖有缺陷的 `__del__` 链**：当前 loader 使用 `weakref.finalize(scene_bin, _cleanup_temp_dir, tmp_dir)` 延迟清理，初次报告第 12 条关于每次加载必然永久泄漏临时文件的结论不成立。
+
+以下问题经复核仍可从当前代码确认：
+
+1. **邮箱序号超前时仍可能静默跳过全量网格消息**：`sync_geometry.py` 为网格更新和顶点快路径写入同一 mesh mailbox；两类事件分别排队时，较早事件读取时若 mailbox 已被后续写入推进，Python `_read_mailbox_slice()` 会把 `seq > revision` 作为“被更新消息覆盖”直接返回 `None`，此分支不触发恢复。后续 `MESH_VERTICES_UPDATE` 仅更新已有 mesh 的位置数据，新网格缺少初始拓扑时仍会被忽略。拓扑变化与全量消息尚未送达时的交错需要隔离 revision/layout 或触发定向恢复。
+2. **离线 `uid()` 对无持久 UUID 的 datablock 仍只在进程内缓存随机 ID**：loader.py 的 headless 脚本读取 `block.get(UUID_PROP)`，缺失时只写入 `_uid_cache`，并未写回 datablock。该缓存保证同一 pointer 在单次提取中的重复调用稳定，但导出结果不具备跨次加载稳定性。因此旧报告所称“同一 datablock 在一次运行中每次调用都随机、引用全面断裂”表述过度，应该改为“UUID 不持久化，重复离线加载同一文件可能生成不同 UUID”。
+3. **`wait_for_snapshot()` 的完成判定仍需验证**：当前实现检查 `_has_snapshot_data`，已不是旧报告中的 `revision > 0` 条件。需核对该标志在连接、订阅更新、场景切换与部分主题快照时的置位/清除是否代表完整快照批次，旧报告关于“revision 恒大于零”的具体触发机制已过时。
+4. **场景时长与帧步进仍不一致**：`extractor.py` 用 `frame_step` 计算 `frame_count`，但 `duration_seconds` 按 `span_frames / effective_fps` 计算，没有考虑 `frame_step`。当 `frame_step > 1` 时，按输出帧数计算的播放时长与字段值不一致。
+5. **Python 邮箱缓存的 FIFO 性能问题已修正**：Python `_mailbox_view()` 当前命中缓存时调用 `move_to_end()`，初次报告中“Python 与 C++ 都是 FIFO”的描述不准确。C++ 端仍需独立确认其命中缓存是否更新最近使用顺序。
+6. **场景切换的 mailbox 生命周期仍需要端到端验证**：`on_load_post()` 清理 mailbox 后会立即发布新场景快照，控制线程也会处理排队中的 `MESH_DELETE` 并释放对应 mailbox。当前 `_send_pending()` 已没有初次报告所称的第二次 `SCENE_LOADED` 清理，但跨线程 mailbox 发布、写入及释放仍缺少统一的生命周期顺序，需要重点验证场景切换与旧删除事件交错。
+
+复核范围为静态阅读当前工作区的关键路径和已有报告中的高影响断言。由于本机项目依赖不完整，本次未运行 Blender 插件集成测试或 SDK 端到端测试；本次也未修改项目代码。
