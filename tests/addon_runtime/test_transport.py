@@ -113,7 +113,7 @@ class ControlChannelTests(unittest.TestCase):
         geo_msgs = self.decode_outgoing(channel, client_geo)
         other_msgs = self.decode_outgoing(channel, client_other)
 
-        # topic is None -> delivered to every online client even without matching topic.
+        # Untargeted COMPLETE is delivered to scene-topic subscribers (ui_context is one).
         self.assertEqual([m["event"] for m in other_msgs], ["SCENE_SNAPSHOT_COMPLETE"])
         self.assertEqual([m["event"] for m in geo_msgs], ["MESH_UPDATE", "SCENE_SNAPSHOT_COMPLETE"])
         # MESH_UPDATE payload went to its mailbox; client receipt can read it back.
@@ -121,6 +121,43 @@ class ControlChannelTests(unittest.TestCase):
         self.assertTrue(geo_msgs[0]["shared_memory"]["mailbox"])
         # topic None is not filtered out in _send_pending even with empty active topics.
         self.assertFalse(channel._messages)
+
+    def test_target_client_delivery_is_fifo_and_private(self):
+        channel = self.make_channel()
+        target = self._FakeClient()
+        other = self._FakeClient()
+        non_scene = self._FakeClient()
+        channel._clients.update({target, other, non_scene})
+        channel._client_topics[target] = frozenset({transport.TOPIC_RENDER_GEOMETRY})
+        channel._client_topics[other] = frozenset({transport.TOPIC_RENDER_GEOMETRY})
+        channel._client_topics[non_scene] = frozenset({transport.TOPIC_APP_MESSAGE})
+        channel._recompute_active_topics_locked()
+
+        channel.publish({"event": "MESH_UPDATE", "mesh_uuid": "m1"}, b"abc")
+        channel.publish({"event": "SCENE_SNAPSHOT_COMPLETE", "topics": ["render_geometry"]})
+        channel.publish(
+            {"event": "SCENE_SNAPSHOT_COMPLETE", "topics": ["render_geometry"]},
+            target_client=target,
+        )
+        channel.publish(
+            {"event": "SCENE_SNAPSHOT_COMPLETE", "topics": []},
+            target_client=non_scene,
+        )
+        channel._send_pending()
+
+        target_msgs = self.decode_outgoing(channel, target)
+        other_msgs = self.decode_outgoing(channel, other)
+        non_scene_msgs = self.decode_outgoing(channel, non_scene)
+        self.assertEqual(
+            [m["event"] for m in target_msgs],
+            ["MESH_UPDATE", "SCENE_SNAPSHOT_COMPLETE", "SCENE_SNAPSHOT_COMPLETE"],
+        )
+        self.assertEqual([m["event"] for m in other_msgs], ["MESH_UPDATE", "SCENE_SNAPSHOT_COMPLETE"])
+        self.assertEqual(len(non_scene_msgs), 1)
+        self.assertEqual(non_scene_msgs[0]["event"], "SCENE_SNAPSHOT_COMPLETE")
+        self.assertEqual(non_scene_msgs[0]["topics"], [])
+        for m in target_msgs:
+            self.assertNotIn("_target_client", m)
 
     def test_purge_events_removes_dict_and_coalesced_tokens(self):
         channel = self.make_channel()

@@ -185,6 +185,57 @@ class WriterFixesTest(unittest.TestCase):
         self.assertNotIn(mesh_uuid, self.uuid_owners)
         self.assertNotIn(mesh_uuid, self.writer._UUID_INDEX)
 
+    def test_mesh_data_foreach_set_uses_unsigned_uint32_buffers(self):
+        mesh_uuid = str(uuid4())
+        base_payload = _triangle_payload()
+        ok, err, mesh, _ = self.writer.apply_mesh_data_write(
+            {
+                "mesh_uuid": mesh_uuid,
+                "create_if_missing": True,
+                "vertex_count": 3,
+                "index_count": 3,
+                "_payload_bytes": base_payload,
+            },
+            self.shm_cache,
+            self.uuid_owners,
+            self.scene,
+        )
+        self.assertTrue(ok, err)
+
+        from unittest import mock
+
+        seen = []
+
+        def spy_poly(poly_self, prop, values):
+            seen.append((prop, getattr(values, "typecode", None), str(getattr(values, "dtype", ""))))
+            return [setattr(p, prop, int(v)) for p, v in zip(poly_self._items, values)]
+
+        def spy_loop(loop_self, prop, values):
+            seen.append((prop, getattr(values, "typecode", None), str(getattr(values, "dtype", ""))))
+            return [setattr(l, prop, int(v)) for l, v in zip(loop_self._items, values)]
+
+        payload = base_payload + struct.pack("<I", 2)
+        with mock.patch.object(type(mesh.polygons), "foreach_set", spy_poly), mock.patch.object(
+            type(mesh.loops), "foreach_set", spy_loop
+        ):
+            ok, err, _, _ = self.writer.apply_mesh_data_write(
+                {
+                    "mesh_uuid": mesh_uuid,
+                    "vertex_count": 3,
+                    "index_count": 3,
+                    "material_indices_bytes": 4,
+                    "_payload_bytes": payload,
+                },
+                self.shm_cache,
+                self.uuid_owners,
+                self.scene,
+            )
+        self.assertTrue(ok, err)
+        by_prop = {prop: (typecode, dtype) for prop, typecode, dtype in seen}
+        for prop in ("loop_start", "loop_total", "material_index", "vertex_index"):
+            typecode, dtype = by_prop[prop]
+            self.assertTrue(typecode == "I" or dtype == "uint32", f"{prop} got {typecode}/{dtype}")
+
     def test_mesh_data_invalid_vertex_count_creates_no_orphan(self):
         mesh_uuid = str(uuid4())
         ok, err, _, _ = self.writer.apply_mesh_data_write(

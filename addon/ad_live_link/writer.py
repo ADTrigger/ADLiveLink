@@ -671,24 +671,26 @@ def apply_mesh_data_write(
             if np is not None:
                 indices = np.frombuffer(buffer, dtype=np.uint32, count=index_count, offset=pos)
                 mesh.loops.foreach_set("vertex_index", indices)
-                loop_starts = np.arange(0, index_count, 3, dtype=np.int32)
-                loop_totals = np.full(triangle_count, 3, dtype=np.int32)
+                # PROP_UNSIGNED fields require an unsigned buffer format ('I') to avoid
+                # Blender's slow per-element Python conversion fallback in foreach_set.
+                loop_starts = np.arange(0, index_count, 3, dtype=np.uint32)
+                loop_totals = np.full(triangle_count, 3, dtype=np.uint32)
                 mesh.polygons.foreach_set("loop_start", loop_starts)
                 mesh.polygons.foreach_set("loop_total", loop_totals)
             else:
                 indices = array("I")
                 indices.frombytes(buffer[pos:pos + idx_bytes])
                 mesh.loops.foreach_set("vertex_index", indices)
-                mesh.polygons.foreach_set("loop_start", array("i", range(0, index_count, 3)))
-                mesh.polygons.foreach_set("loop_total", array("i", [3] * triangle_count))
+                mesh.polygons.foreach_set("loop_start", array("I", range(0, index_count, 3)))
+                mesh.polygons.foreach_set("loop_total", array("I", [3] * triangle_count))
         pos += idx_bytes
 
         if mat_idx_bytes >= triangle_count * 4 and triangle_count > 0 and buffer is not None:
             if np is not None:
-                mat_indices = np.frombuffer(buffer, dtype=np.int32, count=triangle_count, offset=pos)
+                mat_indices = np.frombuffer(buffer, dtype=np.uint32, count=triangle_count, offset=pos)
                 mesh.polygons.foreach_set("material_index", mat_indices)
             else:
-                mat_indices = array("i")
+                mat_indices = array("I")
                 mat_indices.frombytes(buffer[pos:pos + triangle_count * 4])
                 mesh.polygons.foreach_set("material_index", mat_indices)
         pos += mat_idx_bytes

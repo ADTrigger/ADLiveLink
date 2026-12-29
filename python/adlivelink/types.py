@@ -53,6 +53,16 @@ class VertexGroupWeights:
 
 
 @dataclass(slots=True)
+class GenericAttributeData:
+    name: str
+    domain: str           # "POINT" (V), "CORNER" (L), or "FACE" (remapped to T triangles)
+    data_type: str        # "FLOAT", "FLOAT2", "FLOAT_VECTOR", "QUATERNION", "INT", "BOOLEAN"
+    components: int
+    count: int
+    values: np.ndarray    # float32 or int32 (count, components); INT/BOOLEAN use int32
+
+
+@dataclass(slots=True)
 class MeshData:
     mesh_uuid: str
     positions: np.ndarray        # float32 (V, 3)
@@ -69,6 +79,10 @@ class MeshData:
     color_attributes: dict[str, ColorAttributeData] = field(default_factory=dict)
     vertex_weights: VertexGroupWeights = field(default_factory=VertexGroupWeights)
     per_corner_normals: bool = False
+    prim_quads: np.ndarray | None = None           # uint32 (T, 4); v3 == 0xFFFFFFFF for non-quads
+    has_tangents: bool = False
+    tangents: np.ndarray | None = None             # float32 (L, 4) when has_tangents is True
+    generic_attributes: dict[str, GenericAttributeData] = field(default_factory=dict)
     vertex_revision: int = 0
     topology_revision: int = 0
 

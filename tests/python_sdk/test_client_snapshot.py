@@ -107,11 +107,12 @@ class SnapshotSemanticsTests(unittest.TestCase):
         self.assertTrue(client.wait_for_snapshot(1.0))
         self.assertEqual(client.snapshot().scene_info.scene_uuid, "s1")
 
-        # Removing scene topics clears local scene data and _has_snapshot_data.
+        # Removing scene topics prunes local scene data, but remaining subscribed data
+        # is still current, so snapshot-ready state stays valid without a new snapshot.
         with cv:
             cmds.clear()
         self.assertTrue(client.set_subscriptions(["viewport"]))
-        self.assertFalse(client.wait_for_snapshot(0.2))
+        self.assertTrue(client.wait_for_snapshot(0.2))
         self.assertIsNone(client.snapshot().scene_info)
 
         # Re-adding a scene topic triggers request_snapshot and waits for new COMPLETE.

@@ -78,6 +78,7 @@ CRITICAL_PUBLISH_EVENTS: frozenset[str] = frozenset(
         "ARMATURE_DELETE",
         "IMAGE_DELETE",
         "WORLD_CLEARED",
+        "SCENE_SNAPSHOT_COMPLETE",
         "WRITE_ACK",
         "SUBSCRIPTIONS_ACK",
     }
@@ -669,6 +670,7 @@ class ControlChannel:
         *,
         coalesce_key: tuple | None = None,
         exclude_client=None,
+        target_client=None,
     ) -> None:
         if self._stop.is_set():
             return
@@ -677,6 +679,8 @@ class ControlChannel:
             message["_payload"] = payload
         if exclude_client is not None:
             message["_exclude_client"] = exclude_client
+        if target_client is not None:
+            message["_target_client"] = target_client
         if message.get("event") == "READY":
             self._latest_ready = message
         event = str(message.get("event") or "")
@@ -1391,7 +1395,7 @@ class ControlChannel:
                             self._coalesced_messages.pop(ckey, None)
                 return
 
-        tagged_chunks: list[tuple[str | None, str | None, object, bytes]] = []
+        tagged_chunks: list[tuple[str | None, str | None, object, object, bytes]] = []
         for item in pending:
             if self._stop.is_set():
                 break
@@ -1406,6 +1410,7 @@ class ControlChannel:
                 message = item
             event = message.get("event")
             exclude_client = message.pop("_exclude_client", None)
+            target_client = message.pop("_target_client", None)
             topic = EVENT_TOPIC.get(event)
             if event == "SCENE_LOADED":
                 if not (active_topics & SCENE_TOPICS):
@@ -1428,27 +1433,28 @@ class ControlChannel:
                 except ValueError as exc:
                     print(f"Live Link skipped oversized payload: {exc}")
                     continue
-            tagged_chunks.append((event, topic, exclude_client, self._encode_message(message)))
+            tagged_chunks.append((event, topic, exclude_client, target_client, self._encode_message(message)))
         self._flush_batch(tagged_chunks, client_entries)
         with self._lock:
             has_more = bool(self._messages)
         if has_more:
             self._wake()
 
-    def _flush_batch(self, tagged_chunks: list[tuple[str | None, str | None, object, bytes]], client_entries) -> None:
+    def _flush_batch(self, tagged_chunks, client_entries) -> None:
         if not tagged_chunks:
             return
-        has_excludes = any(exc is not None for _ev, _t, exc, _chunk in tagged_chunks)
-        if not has_excludes:
+        has_filters = any(exc is not None or tgt is not None for _ev, _t, exc, tgt, _chunk in tagged_chunks)
+        if not has_filters:
             groups: dict[frozenset[str], list] = {}
             for client, topics in client_entries:
                 groups.setdefault(topics, []).append(client)
             for topics, group_clients in groups.items():
                 batch = b"".join(
                     chunk
-                    for ev, topic, _exc, chunk in tagged_chunks
+                    for ev, topic, _exc, _tgt, chunk in tagged_chunks
                     if (ev == "SCENE_LOADED" and bool(topics & SCENE_TOPICS))
-                    or (ev != "SCENE_LOADED" and (topic is None or topic in topics))
+                    or (ev == "SCENE_SNAPSHOT_COMPLETE" and bool(topics & SCENE_TOPICS))
+                    or (ev not in ("SCENE_LOADED", "SCENE_SNAPSHOT_COMPLETE") and (topic is None or topic in topics))
                 )
                 if not batch:
                     continue
@@ -1458,11 +1464,13 @@ class ControlChannel:
         for client, topics in client_entries:
             batch = b"".join(
                 chunk
-                for ev, topic, exc, chunk in tagged_chunks
+                for ev, topic, exc, tgt, chunk in tagged_chunks
                 if exc is not client
+                and (tgt is None or tgt == client)
                 and (
                     (ev == "SCENE_LOADED" and bool(topics & SCENE_TOPICS))
-                    or (ev != "SCENE_LOADED" and (topic is None or topic in topics))
+                    or (ev == "SCENE_SNAPSHOT_COMPLETE" and (tgt is not None or bool(topics & SCENE_TOPICS)))
+                    or (ev not in ("SCENE_LOADED", "SCENE_SNAPSHOT_COMPLETE") and (topic is None or topic in topics))
                 )
             )
             if batch:

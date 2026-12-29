@@ -235,5 +235,78 @@ class ShmAndSnapshotTests(unittest.TestCase):
         self.assertEqual(updated.normals.dtype, np.float32)
 
 
+    def test_mesh_update_decodes_sections_10_to_12_with_unaligned_offsets(self):
+        # V=3, N=1 -> vertex_weights_bytes = 22 (2 mod 4), so sections 10-12 start
+        # at offsets not divisible by 4. Verify cursor advancement and dtypes.
+        positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+        normals = np.tile(np.array([[0, 0, 1]], dtype=np.float32), (3, 1))
+        indices = np.array([[0, 1, 2]], dtype=np.uint32)
+        mat_indices = np.array([0], dtype=np.int32)
+        vw_offsets = np.array([0, 1, 1, 1], dtype=np.uint32)
+        vw_weights = np.array([0.75], dtype=np.float32)
+        vw_groups = np.array([0], dtype=np.uint16)
+        vw_block = vw_offsets.tobytes() + vw_weights.tobytes() + vw_groups.tobytes()
+        self.assertEqual(len(vw_block) % 4, 2)
+
+        prim_quads = np.array([[0, 1, 2, 0xFFFFFFFF]], dtype=np.uint32)
+        tangents = np.arange(12, dtype=np.float32).reshape(3, 4) * 0.1
+        float_attr = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32)
+        bool_attr = np.array([[1], [0], [1]], dtype=np.int32)
+        ga_block = float_attr.tobytes() + bool_attr.tobytes()
+
+        payload = (
+            positions.tobytes() + normals.tobytes() + indices.tobytes() + mat_indices.tobytes()
+            + vw_block + prim_quads.tobytes() + tangents.tobytes() + ga_block
+        )
+        shm = shared_memory.SharedMemory(create=True, size=len(payload))
+        self.shms.append(shm)
+        shm.buf[:len(payload)] = payload
+
+        def run_apply(has_tangents: bool) -> MeshData:
+            mesh_info = {
+                "vertex_count": 3, "index_count": 3, "triangle_count": 1, "loop_count": 3,
+                "has_uv": False, "per_corner_normals": False,
+                "coordinates_bytes": 36, "normals_bytes": 36, "indices_bytes": 12,
+                "material_indices_bytes": 4, "uvs_bytes": 0, "triangle_loops_bytes": 0,
+                "extra_uvs_bytes": 0, "color_attributes_bytes": 0,
+                "vertex_weights_bytes": len(vw_block), "vertex_weight_count": 1,
+                "vertex_group_names": ["g0"],
+                "prim_quads_bytes": 16, "tangents_bytes": 48, "has_tangents": has_tangents,
+                "generic_attributes_bytes": len(ga_block),
+                "generic_attributes": [
+                    {"name": "f2", "domain": "POINT", "data_type": "FLOAT2", "components": 2, "count": 3, "bytes": 24},
+                    {"name": "b1", "domain": "POINT", "data_type": "BOOLEAN", "components": 1, "count": 3, "bytes": 12},
+                ],
+            }
+            client = LiveLinkClient(host="127.0.0.1", port=1)
+            rev = client._apply_mesh_update({
+                "event": "MESH_UPDATE",
+                "mesh_uuid": "m-ext",
+                "mesh": mesh_info,
+                "shared_memory": {"name": shm.name, "offset": 0, "size": len(payload), "total_size": len(payload)},
+            })
+            self.assertGreater(rev, 0)
+            out = client.snapshot(deep=True).meshes["m-ext"]
+            client.stop()
+            return out
+
+        m = run_apply(True)
+        np.testing.assert_array_equal(m.prim_quads, prim_quads)
+        self.assertTrue(m.has_tangents)
+        np.testing.assert_allclose(m.tangents, tangents, rtol=1e-6)
+        np.testing.assert_allclose(m.generic_attributes["f2"].values, float_attr)
+        np.testing.assert_array_equal(m.generic_attributes["b1"].values, bool_attr)
+        self.assertEqual(m.generic_attributes["b1"].values.dtype, np.int32)
+        self.assertEqual(m.generic_attributes["f2"].values.dtype, np.float32)
+        self.assertAlmostEqual(float(m.vertex_weights.weights[0]), 0.75)
+
+        # When has_tangents is False, tangents stay None/empty but generic attrs must not shift.
+        m2 = run_apply(False)
+        self.assertFalse(m2.has_tangents)
+        self.assertIsNone(m2.tangents)
+        np.testing.assert_allclose(m2.generic_attributes["f2"].values, float_attr)
+        np.testing.assert_array_equal(m2.generic_attributes["b1"].values, bool_attr)
+
+
 if __name__ == "__main__":
     unittest.main()

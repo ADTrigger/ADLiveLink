@@ -184,6 +184,7 @@ class LiveLinkRuntime:
         self._was_non_object_mode = False
         self._snapshot_pending = False
         self._pending_snapshot_topics: set[str] = set()
+        self._snapshot_waiters: dict[object, frozenset[str]] = {}
         self._undo_diff_pending = False
         self._undo_diff_due_at = 0.0
         self._history_transition = False
@@ -391,6 +392,7 @@ class LiveLinkRuntime:
         self._was_non_object_mode = False
         self._snapshot_pending = False
         self._pending_snapshot_topics.clear()
+        self._snapshot_waiters.clear()
         self._history_transition = False
         self._structure_dirty = False
         self._last_scene_object_count = -1
@@ -904,12 +906,39 @@ class LiveLinkRuntime:
         if include_geometry:
             geom.prune_stale_meshes(self.control, active_meshes)
 
+    def _complete_snapshot_waiters(self, target_topics: frozenset[str], active_scene: frozenset[str]) -> None:
+        """Send directed completion barriers to clients whose requested scene topics are ready.
+
+        Runs inside ``publish`` FIFO order after the batch's messages, so a targeted
+        completion marker cannot overtake shared-memory mesh updates or leak completion
+        to unrelated clients that requested a different (still pending) snapshot.
+        """
+        if not self._snapshot_waiters or self.control is None:
+            return
+        done = []
+        for client, requested in list(self._snapshot_waiters.items()):
+            effective = requested & active_scene
+            if effective and not effective.issubset(target_topics):
+                # Keep uncovered active topics queued for the next batch.
+                self._pending_snapshot_topics.update(effective - target_topics)
+                continue
+            done.append((client, target_topics & effective))
+        for client, covered in done:
+            self._snapshot_waiters.pop(client, None)
+            self.control.publish(
+                {"event": "SCENE_SNAPSHOT_COMPLETE", "topics": sorted(covered)},
+                target_client=client,
+            )
+        if self._pending_snapshot_topics:
+            self._snapshot_pending = True
+
     def publish_scene_snapshot(
         self,
         topics=None,
         *,
         full_snapshot: bool = True,
         check_mesh_hashes: bool = False,
+        broadcast_complete: bool = False,
     ):
         scene = getattr(bpy.context, "scene", None)
         requested = SCENE_TOPICS if topics is None else (frozenset(topics) & SCENE_TOPICS)
@@ -922,7 +951,10 @@ class LiveLinkRuntime:
         if not target_topics:
             self._pending_snapshot_topics.difference_update(requested)
             self._snapshot_pending = bool(self._pending_snapshot_topics)
-            self.control.publish({"event": "SCENE_SNAPSHOT_COMPLETE", "topics": []})
+            if broadcast_complete:
+                self.control.publish({"event": "SCENE_SNAPSHOT_COMPLETE", "topics": []})
+                self._snapshot_waiters.clear()
+            self._complete_snapshot_waiters(frozenset(), active & SCENE_TOPICS)
             return
         want_viewport = TOPIC_VIEWPORT in target_topics
         want_meta = TOPIC_SCENE_META in target_topics
@@ -979,7 +1011,10 @@ class LiveLinkRuntime:
             self._ui_context_sync.publish_if_changed(self.control, force=full_snapshot)
         self._pending_snapshot_topics.difference_update(target_topics)
         self._snapshot_pending = bool(self._pending_snapshot_topics)
-        self.control.publish({"event": "SCENE_SNAPSHOT_COMPLETE", "topics": sorted(target_topics)})
+        if broadcast_complete:
+            self.control.publish({"event": "SCENE_SNAPSHOT_COMPLETE", "topics": sorted(target_topics)})
+            self._snapshot_waiters.clear()
+        self._complete_snapshot_waiters(target_topics, active & SCENE_TOPICS)
 
     def publish_scene_structure_changes(self):
         scene = getattr(bpy.context, "scene", None)
@@ -1573,7 +1608,18 @@ class LiveLinkRuntime:
                         if client is not None:
                             self.control.mark_client_handshake_complete(client)
                         client_topics = self.control.get_client_topics(client) if client is not None else ALL_TOPICS
-                        requested = client_topics & SCENE_TOPICS
+                        requested = frozenset(client_topics & SCENE_TOPICS)
+                        if client is not None:
+                            if requested:
+                                self._snapshot_waiters[client] = (
+                                    self._snapshot_waiters.get(client, frozenset()) | requested
+                                )
+                            else:
+                                self._snapshot_waiters.pop(client, None)
+                                self.control.publish(
+                                    {"event": "SCENE_SNAPSHOT_COMPLETE", "topics": []},
+                                    target_client=client,
+                                )
                         if requested:
                             self._pending_snapshot_topics.update(requested)
                             self._snapshot_pending = True
@@ -1594,6 +1640,7 @@ class LiveLinkRuntime:
                 app_bus.dispatch_client_event(ev, cid)
         for disconnected in self.control.pop_disconnected_clients():
             self._incoming_shm.release_owner(disconnected)
+            self._snapshot_waiters.pop(disconnected, None)
         if self._history_transition:
             self._materialize_deferred_payloads()
             return 0.02
@@ -1655,6 +1702,7 @@ class LiveLinkRuntime:
                 self._last_activity_time = now
                 self._last_edit_flush = now
                 return 0.016
+            self._complete_snapshot_waiters(frozenset(), active_topics & SCENE_TOPICS)
 
         if self._undo_diff_pending:
             now = perf_counter()
@@ -1847,7 +1895,7 @@ def on_load_post(_dummy):
         runtime.control.mailboxes.clear()
         if runtime._active_topics() & SCENE_TOPICS:
             runtime.control.publish({"event": "SCENE_LOADED"})
-        runtime.publish_scene_snapshot()
+        runtime.publish_scene_snapshot(broadcast_complete=True)
 
 
 @persistent

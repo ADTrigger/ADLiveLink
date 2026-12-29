@@ -26,6 +26,7 @@ from .types import (
     ArmatureData,
     BoneData,
     ColorAttributeData,
+    GenericAttributeData,
     ImageData,
     InstanceData,
     LightData,
@@ -137,6 +138,13 @@ def _deep_copy_mesh(mesh: MeshData) -> MeshData:
     vw_copy.weights = mesh.vertex_weights.weights.copy()
     vw_copy.group_indices = mesh.vertex_weights.group_indices.copy()
     copied.vertex_weights = vw_copy
+    copied.prim_quads = mesh.prim_quads.copy() if mesh.prim_quads is not None else None
+    copied.tangents = mesh.tangents.copy() if mesh.tangents is not None else None
+    copied.generic_attributes = {}
+    for name, attr in mesh.generic_attributes.items():
+        attr_copy = copy.copy(attr)
+        attr_copy.values = attr.values.copy()
+        copied.generic_attributes[name] = attr_copy
     return copied
 
 def _normalize_topics(topics: Iterable[str]) -> frozenset[str]:
@@ -365,10 +373,11 @@ class LiveLinkClient:
                 added_scene = (topic_set - prev_topics) & SCENE_TOPICS
                 if added_scene and self._connected:
                     need_snapshot = True
-            cleared_scene = False
+            # Removing topics only prunes local state; remaining subscribed data is still
+            # up to date via the incremental stream, so keep the snapshot-ready flag.
+            # Only adding new scene topics (handled by request_snapshot below) resets it.
             if TOPIC_RENDER_GEOMETRY not in topic_set:
                 self._scene.meshes.clear()
-                cleared_scene = True
             if TOPIC_RENDER_INSTANCES not in topic_set:
                 self._scene.instances.clear()
                 self._scene.materials.clear()
@@ -377,19 +386,13 @@ class LiveLinkClient:
                 self._scene.armatures.clear()
                 self._scene.scene_objects.clear()
                 self._scene.modifiers.clear()
-                cleared_scene = True
             if TOPIC_VIEWPORT not in topic_set:
                 self._scene.view = None
-                cleared_scene = True
             if TOPIC_UI_CONTEXT not in topic_set:
                 self._scene.ui_context = None
-                cleared_scene = True
             if TOPIC_SCENE_META not in topic_set:
                 self._scene.world = None
                 self._scene.scene_info = None
-                cleared_scene = True
-            if cleared_scene:
-                self._has_snapshot_data = False
         cmd: dict[str, Any] = {"event": "SET_SUBSCRIPTIONS", "topics": sorted_topics}
         if request_id is not None:
             cmd["request_id"] = str(request_id)
@@ -1731,10 +1734,13 @@ class LiveLinkClient:
         col_b = int(mesh_info.get("color_attributes_bytes", 0))
         vw_b = int(mesh_info.get("vertex_weights_bytes", 0))
         vw_count = int(mesh_info.get("vertex_weight_count", 0))
+        pq_b = int(mesh_info.get("prim_quads_bytes", 0))
+        tg_b = int(mesh_info.get("tangents_bytes", 0))
+        ga_b = int(mesh_info.get("generic_attributes_bytes", 0))
 
-        if min(vc, ic, tc, lc, co_b, no_b, id_b, mi_b, uv_b, tl_b, ex_uv_b, col_b, vw_b, vw_count) < 0:
+        if min(vc, ic, tc, lc, co_b, no_b, id_b, mi_b, uv_b, tl_b, ex_uv_b, col_b, vw_b, vw_count, pq_b, tg_b, ga_b) < 0:
             return 0
-        total_needed = co_b + no_b + id_b + mi_b + uv_b + tl_b + ex_uv_b + col_b + vw_b
+        total_needed = co_b + no_b + id_b + mi_b + uv_b + tl_b + ex_uv_b + col_b + vw_b + pq_b + tg_b + ga_b
         if total_needed > len(raw):
             return 0
         if vc and co_b < vc * 12:
@@ -1849,6 +1855,52 @@ class LiveLinkClient:
                 vertex_weights = VertexGroupWeights(group_names=vg_names)
         else:
             vertex_weights = VertexGroupWeights(group_names=vg_names)
+        pos += vw_b
+
+        # Section 10: per-triangle quad vertex indices (uint32 T*4; sentinel 0xFFFFFFFF for non-quads).
+        # Sections are contiguous without padding, so always advance by the declared byte counts
+        # (offsets may only be 2-byte aligned after odd-N vertex_weights).
+        prim_quads = None
+        if tc > 0 and pq_b >= tc * 16:
+            prim_quads = np.frombuffer(raw[pos:pos + tc * 16], dtype=np.uint32).reshape(tc, 4)
+        pos += pq_b
+
+        # Section 11: MikkTSpace per-loop tangents. Advance unconditionally by tg_b even when
+        # has_tangents is False (writer emits a fallback block of tg_b bytes on calc_tangents error).
+        has_tangents_out = False
+        tangents = None
+        if bool(mesh_info.get("has_tangents", False)) and lc > 0 and tg_b >= lc * 16:
+            tangents = np.frombuffer(raw[pos:pos + lc * 16], dtype=np.float32).reshape(lc, 4)
+            has_tangents_out = True
+        pos += tg_b
+
+        # Section 12: generic mesh.attributes buffers (float32 or int32).
+        generic_attrs_dict: dict[str, GenericAttributeData] = {}
+        ga_meta = mesh_info.get("generic_attributes")
+        if isinstance(ga_meta, list) and ga_b > 0:
+            g_pos = pos
+            g_end = pos + ga_b
+            for attr_meta in ga_meta:
+                if not isinstance(attr_meta, dict):
+                    continue
+                abyte = int(attr_meta.get("bytes", 0))
+                count = int(attr_meta.get("count", 0))
+                components = int(attr_meta.get("components", 1))
+                if abyte < 0 or count < 0 or components <= 0 or g_pos + abyte > g_end:
+                    break
+                dtype = np.int32 if str(attr_meta.get("data_type", "")) in ("INT", "BOOLEAN") else np.float32
+                needed = count * components * 4
+                if count > 0 and abyte >= needed:
+                    aname = str(attr_meta.get("name", ""))
+                    generic_attrs_dict[aname] = GenericAttributeData(
+                        name=aname,
+                        domain=str(attr_meta.get("domain", "")),
+                        data_type=str(attr_meta.get("data_type", "")),
+                        components=components,
+                        count=count,
+                        values=np.frombuffer(raw[g_pos:g_pos + needed], dtype=dtype).reshape(count, components),
+                    )
+                g_pos += abyte
 
         with self._lock:
             prev = self._scene.meshes.get(mesh_uuid)
@@ -1869,6 +1921,10 @@ class LiveLinkClient:
                 color_attributes=color_attrs_dict,
                 vertex_weights=vertex_weights,
                 per_corner_normals=per_corner_normals,
+                prim_quads=prim_quads,
+                has_tangents=has_tangents_out,
+                tangents=tangents,
+                generic_attributes=generic_attrs_dict,
                 vertex_revision=vrev,
                 topology_revision=trev,
             )

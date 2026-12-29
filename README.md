@@ -19,7 +19,7 @@
 - **双向实时回写（Client → Blender）**：
   - **材质回写（`WRITE_MATERIAL_DATA`）**：修改 Blender 中指定 UUID 材质的 `name`、`base_color`、`metallic`、`roughness`、`use_nodes` 及自定义 `IDProperty`（将键设为 `null`/`None` 可删除该属性）；支持 `create_if_missing` 按需新建材质。
   - **网格顶点高速回写（`WRITE_MESH_VERTICES`）**：通过客户端共享内存将连续 `float32[V * 3]` 顶点坐标经 `foreach_set("co", ...)` 写入 Blender 网格，正确触发位置脏标记（包围盒/三角剖分/BVH 同步失效），可选是否更新法线（`update_normals`，默认 `true`）；若网格处于编辑模式或顶点数不匹配将安全拒绝。带修改器或 Shape Keys 的 `<uuid>:eval` 目标默认拒绝写回以防污染基网格（确需覆盖可显式传 `allow_base_mesh_write=True`）。
-  - **安全与原子性**：写回参数先做数值/长度/索引校验再落盘，材质与修改器写失败会回滚已改字段；`WRITE_MESH_DATA` 校验失败不遗留孤儿网格；`WRITE_OBJECT_TRANSFORM` 的材质槽修改通过对象级 `material_slots` 应用，不影响共享同一网格的其他对象；`WRITE_RNA_PROPERTY` 拒绝篡改 `_live_link_uuid` 等保留键。每次快照批次结束会推送 `SCENE_SNAPSHOT_COMPLETE` 完成屏障事件，Python `wait_for_snapshot()` 据此判断完整批次而非收到单条元数据就提前放行。
+  - **安全与原子性**：写回参数先做数值/长度/索引校验再落盘，材质与修改器写失败会回滚已改字段；`WRITE_MESH_DATA` 校验失败不遗留孤儿网格；`WRITE_OBJECT_TRANSFORM` 的材质槽修改通过对象级 `material_slots` 应用，不影响共享同一网格的其他对象；`WRITE_RNA_PROPERTY` 拒绝篡改 `_live_link_uuid` 等保留键。快照批次结束会推送 `SCENE_SNAPSHOT_COMPLETE` 完成屏障事件（显式 `REQUEST_SNAPSHOT` 的完成事件按请求方定向投递且严格排在批次消息之后，`SCENE_LOADED` 全局重置后才向所有场景订阅者广播），Python `wait_for_snapshot()` 据此判断完整批次而非收到单条元数据或其他客户端的部分快照就提前放行。Python SDK 与 C++ SDK 均解码共享内存全部 12 段网格数据（含 `prim_quads`、MikkTSpace `tangents` 与 `generic_attributes`）。
   - **自回声抑制与回执**：回写默认 `echo=false`：单客户端时抑制回推给写入者自身，多客户端时广播给其他在线客户端而排除写入者（Python SDK 收到写 ACK 不直接改本地缓存 `_scene`，写后立即 `snapshot()` 仍是上次同步值，可调 `request_snapshot()` + `wait_for_snapshot()` 刷新）；携带 `request_id` 时，Blender 端定向向请求客户端返回 `WRITE_ACK`（含 `ok`、`command`、`uuid`、`request_id`、`error`）。
 - **通用瞬态应用层消息通道（`APP_MESSAGE`）与插件总线**：
   - 不修改任何 `bpy.data` 数据块、不入 Undo 栈、不递增 `SceneState.revision`；`READY.capabilities` 当前共宣告 10 项：`app_message`、`subscriptions`、`mesh_attributes`、`ui_context`、`armatures`、`images`、`extended_lights`、`camera_dof`、`instance_visibility`、`native_shader_trees`。
@@ -289,7 +289,7 @@ cl /nologo /std:c++20 /EHsc /O2 /W4 /utf-8 /I cpp\include tests\cpp\test_client.
 %TEMP%\test_client.exe
 ```
 
-本次审查核查结论与修复明细另见 [CODE_REVIEW_VERIFICATION.md](CODE_REVIEW_VERIFICATION.md) 与 [docs/REVIEW_FIX_REPORT.md](docs/REVIEW_FIX_REPORT.md)。
+当前协议字段、快照完成屏障语义与已知兼容边界以本 README 及 [protocol/PROTOCOL.md](protocol/PROTOCOL.md) 为准。
 
 ## 协议与二进制布局
 

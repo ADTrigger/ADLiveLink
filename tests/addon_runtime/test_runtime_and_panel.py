@@ -67,27 +67,65 @@ class SnapshotBarrierTests(unittest.TestCase):
         self.rt._sync_evaluated_instances = mock.MagicMock()
         self.rt._rebuild_dependency_maps = mock.MagicMock()
 
-    def test_normal_completion_publishes_barrier_with_sorted_topics(self):
-        active = frozenset({transport.TOPIC_RENDER_GEOMETRY, transport.TOPIC_RENDER_INSTANCES})
+    def test_normal_completion_publishes_directed_barrier_only_to_satisfied_waiters(self):
+        active = frozenset({
+            transport.TOPIC_RENDER_GEOMETRY,
+            transport.TOPIC_RENDER_INSTANCES,
+            transport.TOPIC_VIEWPORT,
+        })
         self.rt.control.get_active_topics.return_value = active
+        waiter_a, waiter_b = object(), object()
+        self.rt._snapshot_waiters[waiter_a] = frozenset({transport.TOPIC_RENDER_GEOMETRY})
+        # waiter_b needs viewport too, which is not in this batch's target topics.
+        self.rt._snapshot_waiters[waiter_b] = frozenset({transport.TOPIC_RENDER_GEOMETRY, transport.TOPIC_VIEWPORT})
         with mock.patch.object(runtime_mod, "ensure_all_uuids_and_owners", return_value=({}, {})), mock.patch.object(
             runtime_mod, "set_uuid_index"
         ):
-            self.rt.publish_scene_snapshot(topics=set(active) | {transport.TOPIC_VIEWPORT})
+            self.rt.publish_scene_snapshot(topics={transport.TOPIC_RENDER_GEOMETRY})
 
         calls = self.rt.control.publish.call_args_list
         self.assertEqual(len(calls), 1)
         self.assertEqual(
             calls[0].args[0],
-            {"event": "SCENE_SNAPSHOT_COMPLETE", "topics": sorted(active)},
+            {"event": "SCENE_SNAPSHOT_COMPLETE", "topics": [transport.TOPIC_RENDER_GEOMETRY]},
         )
-        self.assertFalse(self.rt._snapshot_pending)
+        self.assertIs(calls[0].kwargs["target_client"], waiter_a)
+        self.assertNotIn(waiter_a, self.rt._snapshot_waiters)
+        self.assertIn(waiter_b, self.rt._snapshot_waiters)
+        self.assertIn(transport.TOPIC_VIEWPORT, self.rt._pending_snapshot_topics)
+        self.assertTrue(self.rt._snapshot_pending)
 
-    def test_empty_target_topics_still_publishes_empty_barrier(self):
+    def test_no_waiters_does_not_broadcast_partial_barrier(self):
+        active = frozenset({transport.TOPIC_RENDER_GEOMETRY})
+        self.rt.control.get_active_topics.return_value = active
+        with mock.patch.object(runtime_mod, "ensure_all_uuids_and_owners", return_value=({}, {})), mock.patch.object(
+            runtime_mod, "set_uuid_index"
+        ):
+            self.rt.publish_scene_snapshot(topics=active)
+        self.rt.control.publish.assert_not_called()
+
+    def test_broadcast_complete_only_for_explicit_global_flag(self):
+        active = frozenset({transport.TOPIC_RENDER_GEOMETRY})
+        self.rt.control.get_active_topics.return_value = active
+        self.rt._snapshot_waiters[object()] = active
+        with mock.patch.object(runtime_mod, "ensure_all_uuids_and_owners", return_value=({}, {})), mock.patch.object(
+            runtime_mod, "set_uuid_index"
+        ):
+            self.rt.publish_scene_snapshot(topics=active, broadcast_complete=True)
+        self.assertEqual(len(self.rt.control.publish.call_args_list), 1)
+        self.rt.control.publish.assert_called_with({"event": "SCENE_SNAPSHOT_COMPLETE", "topics": sorted(active)})
+        self.assertEqual(self.rt._snapshot_waiters, {})
+
+    def test_empty_target_topics_sends_directed_empty_barrier_to_waiters(self):
         self.rt.control.get_active_topics.return_value = frozenset()
         self.rt._pending_snapshot_topics = {transport.TOPIC_RENDER_GEOMETRY}
+        waiter = object()
+        self.rt._snapshot_waiters[waiter] = frozenset({transport.TOPIC_RENDER_GEOMETRY})
         self.rt.publish_scene_snapshot(topics=[transport.TOPIC_RENDER_GEOMETRY])
-        self.rt.control.publish.assert_called_once_with({"event": "SCENE_SNAPSHOT_COMPLETE", "topics": []})
+        self.rt.control.publish.assert_called_once_with(
+            {"event": "SCENE_SNAPSHOT_COMPLETE", "topics": []}, target_client=waiter
+        )
+        self.assertEqual(self.rt._snapshot_waiters, {})
         self.assertFalse(self.rt._snapshot_pending)
 
     def test_history_transition_or_missing_scene_defers_without_barrier(self):
@@ -116,7 +154,7 @@ class LoadAndSceneSwitchCleanupTests(unittest.TestCase):
         order = []
         rt.control.purge_events.side_effect = lambda ev: order.append(("purge", ev)) or 0
         rt.control.mailboxes.clear.side_effect = lambda: order.append(("clear",))
-        rt.publish_scene_snapshot.side_effect = lambda: order.append(("snapshot",))
+        rt.publish_scene_snapshot.side_effect = lambda **_kw: order.append(("snapshot",))
 
         old_timers = bpy.app.timers
         from _bootstrap import FakeTimers
